@@ -52,7 +52,7 @@ if (!OWNER_PHONE_NUMBER) throw new Error('Missing OWNER_PHONE_NUMBER.');
 const MODEL = 'gpt-live-1';
 const ROUTER_MODEL = 'gpt-6-luna';
 const VOICE = 'marin';
-const USER_AGENT = `sv-ai-call-center/3.2-outbound-test-policy-${BUSINESS_POLICY_VERSION}`;
+const USER_AGENT = `sv-ai-call-center/3.3-outbound-test-policy-${BUSINESS_POLICY_VERSION}`;
 const PORT = process.env.PORT || 5050;
 const BUSINESS_TIMEZONE = BUSINESS.timezone;
 
@@ -134,7 +134,9 @@ APPOINTMENT EXTRACTION:
 - Never infer calendar availability.
 - Preserve broad phrases such as "tomorrow morning" in requested_time_text.
 - Use requested_time_minutes=-1 when exact clock time is unknown or ambiguous.
-- If exact clock time is known, convert to minutes after midnight.
+- If exact clock time is known, convert to minutes after midnight in the business timezone.
+- An explicitly requested immediate visit such as "right now" or "today right now" means the current business-local time, not midnight. Use the provided business-local clock. Do not convert vague "today" or "as soon as possible" to an exact time.
+- A goodbye or acknowledgment alone does not change the requested time or urgency; preserve the previously known request.
 Examples: 6 AM=360; 8 AM=480; 10 AM=600; 6 PM=1080; 7:30 PM=1170.
 - Use the newest customer correction.
 - should_announce_fee=true only when the CURRENT CUSTOMER TURN proposes/changes a sufficiently exact visit time or directly asks about the fee for a sufficiently exact time.
@@ -1347,7 +1349,7 @@ fastify.register(async (instance) => {
 
     async function applyRequestedTime(decision) {
       const minutes = decision.requested_time_minutes;
-      const feeCents = getServiceFeeFromMinutes(minutes);
+      const feeCents = getServiceFeeCents(minutes);
 
       if (!feeCents) {
         if (decision.requested_time_text) lastRequestedTimeText = decision.requested_time_text;
@@ -1393,7 +1395,7 @@ fastify.register(async (instance) => {
 
     function maybeAnnounceServiceFee(decision, turnId) {
       if (!decision.should_announce_fee) return;
-      const feeCents = getServiceFeeFromMinutes(decision.requested_time_minutes);
+      const feeCents = getServiceFeeCents(decision.requested_time_minutes);
       if (!feeCents) return;
 
       const key = `${turnId}|${decision.requested_time_minutes}|${decision.requested_time_text}`;
@@ -1467,7 +1469,8 @@ fastify.register(async (instance) => {
 CURRENT CALL STATE:
 ${isOutboundTest ? outboundTest.context : "Inbound customer service call."}
 Business timezone: ${BUSINESS_TIMEZONE}
-Server time: ${new Date().toISOString()}
+Server time (UTC): ${new Date().toISOString()}
+Current business-local time: ${new Intl.DateTimeFormat('en-US', { timeZone: BUSINESS_TIMEZONE, year: 'numeric', month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit', hourCycle: 'h23' }).format(new Date())}
 Job: ${currentJobNumber ? `#${currentJobNumber}` : 'not ready yet'}
 Transfer in progress: ${transferInProgress ? 'yes' : 'no'}
 Call ending: ${twilioHangupRequested ? 'yes' : 'no'}
@@ -1590,8 +1593,17 @@ Resolve the backend request using only verified call state and known business ru
 
     async function applySemanticDecision(decision, turnId, trigger) {
       console.log(`Intent decision [${trigger}]:`, JSON.stringify(decision));
-      await applyCrmUpdate(decision);
-      await applyRequestedTime(decision);
+      // CRM and fee errors must not prevent call-control actions.
+      try {
+        await applyCrmUpdate(decision);
+      } catch (error) {
+        console.error('CRM decision update error:', error);
+      }
+      try {
+        await applyRequestedTime(decision);
+      } catch (error) {
+        console.error('Requested time decision update error:', error);
+      }
 
       if (callbackOfferPending) {
         if (decision.callback_decision === 'accept') {
@@ -1659,7 +1671,27 @@ Resolve the backend request using only verified call state and known business ru
     async function routeCustomerTurn(turnId, turnText, trigger) {
       if (!turnText || transferInProgress || twilioHangupRequested || shuttingDown) return;
       try {
+        const requestTime = new Date();
         const decision = await routeCallIntent(buildRouterContext(turnText));
+        const timeText = typeof decision.requested_time_text === 'string'
+          ? decision.requested_time_text.trim().toLowerCase().replace(/[.!?]+$/, '')
+          : '';
+        // Do not let a relative "right now" request become 00:00.
+        if (/^(?:today\s+)?(?:right now|now)$/.test(timeText)) {
+          const previousText = lastRequestedTimeText.trim().toLowerCase().replace(/[.!?]+$/, '');
+          if (previousText === timeText && Number.isInteger(lastRequestedTimeMinutes) && lastRequestedTimeMinutes >= 0 && lastRequestedTimeMinutes < 1440) {
+            decision.requested_time_minutes = lastRequestedTimeMinutes;
+          } else {
+            const parts = new Intl.DateTimeFormat('en-US', {
+              timeZone: BUSINESS_TIMEZONE, hour: '2-digit', minute: '2-digit', hourCycle: 'h23',
+            }).formatToParts(requestTime);
+            const hour = Number(parts.find((part) => part.type === 'hour')?.value);
+            const minute = Number(parts.find((part) => part.type === 'minute')?.value);
+            if (Number.isInteger(hour) && hour >= 0 && hour < 24 && Number.isInteger(minute) && minute >= 0 && minute < 60) {
+              decision.requested_time_minutes = hour * 60 + minute;
+            }
+          }
+        }
         await applySemanticDecision(decision, turnId, trigger);
       } catch (error) {
         console.error('Semantic router error:', error);
