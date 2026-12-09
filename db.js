@@ -90,7 +90,7 @@ async function ensureThumbtackPlaceholder(client, negotiationId) {
   const job = (await client.query(`
     INSERT INTO jobs (customer_id, source, status, service_fee_cents,
                       thumbtack_negotiation_id, thumbtack_placeholder)
-    VALUES ($1, 'thumbtack', 'requested', 9500, $2, TRUE) RETURNING *
+    VALUES ($1, 'thumbtack', 'requested', NULL, $2, TRUE) RETURNING *
   `, [customer.id, negotiationId])).rows[0];
   await client.query(`
     INSERT INTO job_events (job_number, event_type, details)
@@ -206,7 +206,7 @@ export async function initDatabase() {
         requested_time_text TEXT,
         requested_time_minutes INTEGER,
         confirmed_start TIMESTAMPTZ,
-        service_fee_cents INTEGER NOT NULL DEFAULT 9500,
+        service_fee_cents INTEGER DEFAULT NULL,
         callback_at_caller_number BOOLEAN,
         callback_phone TEXT,
         diagnosis TEXT,
@@ -224,6 +224,9 @@ export async function initDatabase() {
     const jobColumns = [
       ['requested_time_text', 'TEXT'],
       ['requested_time_minutes', 'INTEGER'],
+      ['requested_date_local', 'DATE'],
+      ['requested_window_start_minutes', 'INTEGER'],
+      ['requested_window_end_minutes', 'INTEGER'],
       ['callback_at_caller_number', 'BOOLEAN'],
       ['callback_phone', 'TEXT'],
       ['thumbtack_negotiation_id', 'TEXT'],
@@ -235,6 +238,11 @@ export async function initDatabase() {
         `ALTER TABLE jobs ADD COLUMN IF NOT EXISTS ${column} ${type}`
       );
     }
+
+    // Unknown or mixed visit times must not retain an old fee.
+    // Existing rows are untouched, including historical quoted/paid fees.
+    await client.query(`ALTER TABLE jobs ALTER COLUMN service_fee_cents DROP NOT NULL, ALTER COLUMN service_fee_cents DROP DEFAULT`);
+    console.log('Database migration: nullable service fee and visit window columns ready');
 
     // Expand the legacy status CHECK without losing its previously allowed values.
     // The old and new expressions are combined, and the migration is atomic.
@@ -469,7 +477,7 @@ export async function createJobForCall({ customerId, callSid }) {
         service_fee_cents,
         twilio_call_sid
       )
-      VALUES ($1, 'phone', 'open', 9500, $2)
+      VALUES ($1, 'phone', 'open', NULL, $2)
       ON CONFLICT (twilio_call_sid)
       WHERE twilio_call_sid IS NOT NULL
       DO UPDATE SET
@@ -484,32 +492,21 @@ export async function createJobForCall({ customerId, callSid }) {
 }
 
 export async function updateJobServiceFee({
-  jobNumber,
-  serviceFeeCents,
-  requestedTimeText = null,
-  requestedTimeMinutes = null,
+  jobNumber, serviceFeeCents, requestedTimeText = null, requestedTimeMinutes = null,
+  requestedDateLocal = null, requestedWindowStartMinutes = null, requestedWindowEndMinutes = null,
 }) {
-  const result = await pool.query(
-    `
-      UPDATE jobs
-      SET
-        service_fee_cents = $2,
-        requested_time_text = COALESCE($3, requested_time_text),
-        requested_time_minutes = COALESCE($4, requested_time_minutes),
-        updated_at = NOW()
-      WHERE job_number = $1
-      RETURNING *
-    `,
-    [
-      jobNumber,
-      serviceFeeCents,
-      cleanText(requestedTimeText),
-      Number.isInteger(requestedTimeMinutes) && requestedTimeMinutes >= 0
-        ? requestedTimeMinutes
-        : null,
-    ]
-  );
-
+  const validMinute = n => Number.isInteger(n) && n >= 0 && n <= 1439 ? n : null;
+  if (serviceFeeCents !== null && ![9500, 15000].includes(serviceFeeCents)) {
+    throw new Error('Invalid service-call fee');
+  }
+  // Replace the scheduling state atomically. NULL explicitly clears a stale value.
+  const result = await pool.query(`
+    UPDATE jobs SET service_fee_cents = $2, requested_time_text = $3,
+      requested_time_minutes = $4, requested_date_local = $5::date,
+      requested_window_start_minutes = $6, requested_window_end_minutes = $7,
+      updated_at = NOW() WHERE job_number = $1 RETURNING *
+  `, [jobNumber, serviceFeeCents, cleanText(requestedTimeText), validMinute(requestedTimeMinutes),
+    requestedDateLocal, validMinute(requestedWindowStartMinutes), validMinute(requestedWindowEndMinutes)]);
   return result.rows[0] || null;
 }
 
@@ -874,7 +871,7 @@ export async function upsertThumbtackLead({
             service_fee_cents,
             thumbtack_negotiation_id
           )
-          VALUES ($1, 'thumbtack', $2, $3, 'requested', $4, $5, $6, 9500, $7)
+          VALUES ($1, 'thumbtack', $2, $3, 'requested', $4, $5, $6, NULL, $7)
           RETURNING *
         `,
         [
