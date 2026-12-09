@@ -1,4 +1,5 @@
 import crypto from 'crypto';
+import { createOutboundTest, normalContactAllowedAt } from './outbound-test.js';
 import Fastify from 'fastify';
 import WebSocket from 'ws';
 import dotenv from 'dotenv';
@@ -51,7 +52,7 @@ if (!OWNER_PHONE_NUMBER) throw new Error('Missing OWNER_PHONE_NUMBER.');
 const MODEL = 'gpt-live-1';
 const ROUTER_MODEL = 'gpt-6-luna';
 const VOICE = 'marin';
-const USER_AGENT = `sv-ai-call-center/3.1-thumbtack-policy-${BUSINESS_POLICY_VERSION}`;
+const USER_AGENT = `sv-ai-call-center/3.2-outbound-test-policy-${BUSINESS_POLICY_VERSION}`;
 const PORT = process.env.PORT || 5050;
 const BUSINESS_TIMEZONE = BUSINESS.timezone;
 
@@ -330,6 +331,8 @@ const DELEGATION_TOOL = {
 const fastify = Fastify({ logger: false });
 fastify.register(fastifyFormBody);
 fastify.register(fastifyWs);
+const outboundTest = createOutboundTest({ pool });
+outboundTest.register(fastify);
 
 const acceptedTransfers = new Set();
 
@@ -756,6 +759,8 @@ fastify.post('/thumbtack/webhook', async (request, reply) => {
       logThumbtackCoverage(parsed, lead, 'lead');
       const result = await upsertThumbtackLead(lead);
       jobNumber = result.job?.job_number || null;
+      // Diagnostic only: no calls to real customers, even on new leads.
+      console.log(`Outbound lead dry-run: Job #${jobNumber || 'unknown'} new=${Boolean(result.isNewJob)} phone=${Boolean(lead.phoneE164)} withinHours=${normalContactAllowedAt()} automaticDispatch=OFF`);
 
       console.log(
         `Thumbtack lead saved: negotiation=${parsed.negotiationId}` +
@@ -897,6 +902,8 @@ fastify.register(async (instance) => {
     console.log('Twilio connected');
 
     let streamSid = null;
+    let streamAuthorized = false;
+    let isOutboundTest = false;
     let currentCallSid = null;
     let currentCallerPhone = null;
     let currentCustomerId = null;
@@ -1202,6 +1209,11 @@ fastify.register(async (instance) => {
     }
 
     async function startOwnerTransfer(reason = 'customer-request') {
+      if (isOutboundTest) {
+        console.log('Outbound owner test: human transfer suppressed');
+        await speakAndEnd('This is a test call, so I cannot transfer it. Thank you.', 'outbound-test-transfer-disabled');
+        return;
+      }
       if (
         transferInProgress ||
         twilioHangupRequested ||
@@ -1453,6 +1465,7 @@ fastify.register(async (instance) => {
     function buildRouterContext(currentTurnText) {
       return `
 CURRENT CALL STATE:
+${isOutboundTest ? outboundTest.context : "Inbound customer service call."}
 Business timezone: ${BUSINESS_TIMEZONE}
 Server time: ${new Date().toISOString()}
 Job: ${currentJobNumber ? `#${currentJobNumber}` : 'not ready yet'}
@@ -1813,13 +1826,13 @@ Resolve the backend request using only verified call state and known business ru
     }
 
     function startSession() {
-      if (sessionRequested || !streamSid || openAiWs.readyState !== WebSocket.OPEN) return;
+      if (sessionRequested || !streamAuthorized || !streamSid || openAiWs.readyState !== WebSocket.OPEN) return;
       sessionRequested = true;
       send({
         type: 'session.start',
         session: {
           model: MODEL,
-          instructions: VOICE_PROMPT,
+          instructions: isOutboundTest ? VOICE_PROMPT + outboundTest.context : VOICE_PROMPT,
           delegation: { type: 'client' },
           audio: {
             format: { type: 'audio/pcmu', rate: 8000 },
@@ -1851,7 +1864,7 @@ Resolve the backend request using only verified call state and known business ru
             return;
           }
 
-          const firstLine =
+          const firstLine = isOutboundTest ? outboundTest.opening :
             resumeReason === 'transfer-unavailable'
               ? "Thanks for waiting. I couldn't connect you right now, but I can keep helping you."
               : OPENING;
@@ -1947,9 +1960,31 @@ Resolve the backend request using only verified call state and known business ru
         }
 
         if (data.event === 'start') {
+          if (streamSid) return;
           streamSid = data.start.streamSid;
           currentCallSid = data.start.callSid || null;
           const custom = data.start.customParameters || {};
+          if (custom.OutboundTestId || custom.OutboundTestToken) {
+            try {
+              const test = await outboundTest.claimStream(custom.OutboundTestId, currentCallSid, custom.OutboundTestToken);
+              if (!test || shuttingDown) { await shutdown('invalid-outbound-test-stream'); return; }
+              isOutboundTest = true;
+              currentCallerPhone = test.owner;
+              currentPublicBaseUrl = test.base;
+              currentCustomerId = test.job.customer_id;
+              currentJobNumber = test.job.job_number;
+              currentServiceFeeCents = test.job.service_fee_cents || currentServiceFeeCents;
+              callStartMs = Date.now();
+              console.log(`Outbound test media linked: Job #${currentJobNumber}`);
+              streamAuthorized = true;
+              startSession();
+            } catch (error) {
+              console.error('Outbound test stream rejected:', error.code || error.name);
+              await shutdown('outbound-test-stream-error');
+            }
+            return;
+          }
+          streamAuthorized = true;
           currentCallerPhone = custom.From || null;
           currentPublicBaseUrl = custom.BaseUrl || null;
           const parsedStart = Number(custom.CallStartMs);
@@ -2046,6 +2081,7 @@ Resolve the backend request using only verified call state and known business ru
 async function start() {
   try {
     await initDatabase();
+    await outboundTest.init();
 
     if (!THUMBTACK_WEBHOOK_USERNAME || !THUMBTACK_WEBHOOK_PASSWORD) {
       console.warn(
