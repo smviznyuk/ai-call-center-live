@@ -53,7 +53,7 @@ if (!OWNER_PHONE_NUMBER) throw new Error('Missing OWNER_PHONE_NUMBER.');
 const MODEL = 'gpt-live-1';
 const ROUTER_MODEL = 'gpt-6-luna';
 const VOICE = 'marin';
-const USER_AGENT = `sv-ai-call-center/3.5-outbound-intake-policy-${BUSINESS_POLICY_VERSION}`;
+const USER_AGENT = `sv-ai-call-center/3.6-outbound-intake-policy-${BUSINESS_POLICY_VERSION}`;
 const PORT = process.env.PORT || 5050;
 const BUSINESS_TIMEZONE = BUSINESS.timezone;
 
@@ -62,6 +62,8 @@ const SILENCE_HANGUP_MS = SILENCE_POLICY.secondWaitMs;
 const SILENCE_PROMPT_TRANSCRIPT_QUIET_MS = 1_200;
 const SILENCE_PROMPT_FALLBACK_MS = 5_000;
 const CUSTOMER_TURN_DEBOUNCE_MS = 1_600;
+const ZIP_PARTIAL_DEBOUNCE_MS = 4_500;
+const ZIP_COMPLETE_DEBOUNCE_MS = 2_200;
 const ASSISTANT_TURN_DEBOUNCE_MS = 1_000;
 const CALLBACK_OFFER_MS = LONG_CALL_POLICY.callbackOfferAfterMs;
 const EXTRA_TIME_AFTER_CALLBACK_DECLINE_MS = LONG_CALL_POLICY.extraTimeAfterDeclineMs;
@@ -103,6 +105,7 @@ Do not read this as a checklist and do not ask again for information already sup
 - You own the ordinary spoken intake. Explain the price proactively once and only restate it when the applicable fee changes or the caller asks. Do not delegate ordinary price/time questions.
 - If the caller repeats a broad date or says they are flexible, accept that preference and continue to the next missing field. Do not force a clock time.
 - Today at night is not a regular-hours option; use the current New York local clock supplied below. Offer the next regular-hours preference without promising availability.
+- When you ask for ZIP, wait for all five digits; a pause between digits is not an invitation to speak. If the answer is incomplete, ask for the full five-digit ZIP, not the missing individual digits. Do not guess or change the street address based on a ZIP answer. Ask only once more if needed; respect refusal or goodbye. For address, callback and visit time, interpret the reply in context of your latest question.
 - A brief closing is sufficient; do not recite the entire address, problem, and price unless asked.
 
 BACKEND DELEGATION:
@@ -198,6 +201,9 @@ callback_offer_pending means Mia just asked whether it is okay to call back late
 - if genuinely unclear, callback_decision=not_applicable and action=clarify.
 
 CRM EXTRACTION:
+- EXPECTED INTAKE FIELD is a backend hint captured from Mia's latest question before the customer started speaking. It is not a restriction on safety, human requests, corrections or ending the call. Do not reinterpret an earlier customer answer using a question Mia asked later.
+- When the expected field is service_zip, never convert a digit-only answer into a street address, phone number or visit time. A partial ZIP is not a complete ZIP; do not invent missing digits or infer ZIP from the address. For a normal ZIP answer leave visit_preference_changed=false. Do not change the street address unless the caller explicitly corrects it.
+- When the expected field is callback_at_caller_number, interpret yes/no as callback permission, not acceptance of a new price or time. When it is callback_phone, distinguish phone digits from address or ZIP. When it is requested_time, interpret the reply as a preference, not a confirmed time. When it is service_address, do not infer ZIP from house number.
 Return the best currently known values from the WHOLE conversation, not just the latest fragment.
 customer_name: customer name, empty if unknown.
 preferred_language: en, ru, es, other, unknown.
@@ -387,6 +393,70 @@ function firstText(...values) {
     if (text) return text;
   }
   return '';
+}
+
+// Intake hints are based on the question actually spoken, not on future replies.
+// Undefined = no recognizable question, null = a different question.
+function detectPendingIntakeField(text) {
+  const t = String(text || '').toLowerCase().replace(/[’]/g, "'").trim();
+  if (!t) return undefined;
+  const clauses = t.match(/[^.!?。！？]+[.!?。！？]?/g) || [];
+  const q = (clauses.at(-1) || '').trim();
+  if (!q) return undefined;
+  const question = /[?？]$|\b(?:what|which|where|when|could you|can you|can we|may we|would you|please|tell me|do you|is this|is that)\b|(?:уточните|скажите|назовите|какой|какая|какое|можно ли|можем ли|подскажите|cu[aá]l|puede|podemos|d[ií]game|qu[eé])/.test(q);
+  if (!question) return undefined;
+  if (/\b(?:good time to talk|time to talk|can you talk|are you still there|are you there)\b/i.test(q)) return null;
+  if (/\b(?:zip(?:\s*code)?|postal\s*code|postcode)\b|(?:зип|индекс|почтовый код|c[oó]digo\s+postal)/i.test(q)) return 'service_zip';
+  if (/\b(?:reach you|call you back|text you|callback|call back)\b.*\b(?:this|same|current|that)\s+(?:phone\s+)?number\b|(?:по этому номеру|на этот номер|este n[uú]mero)/i.test(q)) return 'callback_at_caller_number';
+  if (/\b(?:phone number|callback number|best number|number to reach)\b|(?:номер телефона|номер для связи|n[uú]mero de tel[eé]fono)/i.test(q)) return 'callback_phone';
+  if (/\b(?:address|street|location)\b|(?:адрес|улиц[ау]|direcci[oó]n)/i.test(q)) return 'service_address';
+  if (/\b(?:time|day|date|morning|afternoon|evening|when|schedule|appointment|availability)\b|(?:время|когда|день|дат[ау]|horario|hora|cu[aá]ndo|fecha)/i.test(q)) return 'requested_time';
+  return null;
+}
+
+const ZIP_DIGIT_WORDS = Object.freeze({zero:'0',oh:'0',one:'1',two:'2',three:'3',four:'4',five:'5',six:'6',seven:'7',eight:'8',nine:'9',ноль:'0',нуль:'0',один:'1',одна:'1',два:'2',две:'2',три:'3',четыре:'4',пять:'5',шесть:'6',семь:'7',восемь:'8',девять:'9',cero:'0',uno:'1',dos:'2',tres:'3',cuatro:'4',cinco:'5',seis:'6',siete:'7',ocho:'8',nueve:'9'});
+function parseZipAnswer(text, expectedField) {
+  let value = String(text || '').toLowerCase().replace(/[’]/g,"'").trim();
+  const explicit = /^(?:(?:no|sorry|actually|correction)[,\s]+)?(?:(?:my|the)\s+)?(?:zip(?:\s+code)?|postal\s+code|postcode|зип(?:\s*код)?|почтовый индекс|индекс|c[oó]digo postal)\b/i.test(value) || /^(?:зип(?:\s*код)?|почтовый индекс|индекс)(?:\s|:)/i.test(value);
+  if (expectedField !== 'service_zip' && !explicit) return {kind:'other',zip:''};
+  value = value.replace(/^(?:(?:no|sorry|actually|correction|yes|okay|ok)[,\s]+)?(?:(?:my|the)\s+)?(?:zip(?:\s+code)?|postal\s+code|postcode|зип(?:\s*код)?|почтовый индекс|индекс|c[oó]digo postal)[\s:,-]*/i,'');
+  value = value.replace(/^(?:it\s+is|it's|is|its|es|это|yes|okay|ok)[\s:,-]+/i,'').trim();
+  value = value.replace(/[\s,]+(?:thank you|thanks|please|спасибо|gracias)[.!?\s]*$/i,'').trim();
+  // A strict five digit string, optionally formatted ZIP+4; keep leading zero.
+  if (/^\d{5}-\d{4}[.!?\s]*$/.test(value)) return {kind:'complete',zip:value.slice(0,5)};
+  const tokens = value.match(/[\p{L}]+|\d+|[^\s,.;:!?\-\u2013\u2014]/gu) || [];
+  if (!tokens.length) return {kind:'other',zip:''};
+  let digits = '';
+  for (const token of tokens) {
+    if (/^\d+$/.test(token)) digits += token;
+    else if (Object.hasOwn(ZIP_DIGIT_WORDS,token)) digits += ZIP_DIGIT_WORDS[token];
+    else return {kind:'other',zip:''};
+  }
+  if (digits.length === 5) return {kind:'complete',zip:digits};
+  if (digits.length < 5) return {kind:'partial',zip:''};
+  return {kind:'invalid',zip:''};
+}
+
+function protectZipDecision(decision, slot, zipAnswer, knownZip, staleZip, turnText = '') {
+  const crm = {...(decision.crm || {})};
+  const numericZip = zipAnswer.kind === 'complete' || (slot === 'service_zip' && zipAnswer.kind !== 'other');
+  // Only pure ZIP responses receive strict field isolation. A natural-language
+  // correction, safety request, or request for a human still reaches the router.
+  if (numericZip) {
+    crm.service_address = '';
+    crm.callback_phone = '';
+    crm.callback_at_caller_number = 'unknown';
+    decision.visit_preference_changed = false;
+    decision.requested_time_text = '';
+    decision.requested_time_minutes = -1;
+    decision.should_announce_fee = false;
+    decision.fee_question = false;
+  }
+  if (slot === 'service_zip' && !numericZip && !/\b(?:address|street|avenue|road|drive|lane|boulevard|apt|apartment)\b|(?:адрес|улиц|direcci[oó]n|calle)/i.test(turnText)) crm.service_address = '';
+  if (staleZip || zipAnswer.kind === 'complete' || numericZip || slot === 'service_zip') crm.service_zip = '';
+  else if (knownZip && crm.service_zip && crm.service_zip !== knownZip) crm.service_zip = '';
+  decision.crm = crm;
+  return decision;
 }
 
 function escapeXml(value = '') {
@@ -972,6 +1042,14 @@ fastify.register(async (instance) => {
     let feeWrapupAttempted = false;
     let zipWrapupAttempted = false;
     let knownServiceZip = '';
+    let pendingField = null;
+    let customerTurnField = null;
+    let lastAssistantQuestionText = '';
+    let zipCaptureTurnId = 0;
+    let zipSaveChain = Promise.resolve();
+    let crmWriteChain = Promise.resolve();
+    let zipRetryTimer = null;
+    let zipRetryCount = 0;
     let pendingCrm = null;
     let lastCrmSignature = '';
     let callbackOfferPending = false;
@@ -1142,6 +1220,8 @@ fastify.register(async (instance) => {
       if (silenceMonitor) clearInterval(silenceMonitor);
       if (callbackOfferTimer) clearTimeout(callbackOfferTimer);
       if (feeFallbackTimer) clearTimeout(feeFallbackTimer);
+      if (zipRetryTimer) clearTimeout(zipRetryTimer);
+      zipRetryTimer = null;
       feeFallbackTimer = null;
       silenceMonitor = null;
       callbackOfferTimer = null;
@@ -1169,6 +1249,7 @@ fastify.register(async (instance) => {
       if (waitForFinalTranscript && openAiWs.readyState === WebSocket.OPEN) await sleep(500);
 
       finalizeCustomerTurn('call-shutdown');
+      await zipSaveChain;
       finalizeAssistantReadableTurn();
       flushPendingReadableTurns();
       await flushTranscript();
@@ -1216,6 +1297,7 @@ fastify.register(async (instance) => {
 
       try {
         finalizeCustomerTurn('call-ending');
+        await zipSaveChain;
         finalizeAssistantReadableTurn();
         flushPendingReadableTurns();
         await flushTranscript();
@@ -1283,6 +1365,7 @@ fastify.register(async (instance) => {
 
       try {
         finalizeCustomerTurn('transfer-start');
+        await zipSaveChain;
         finalizeAssistantReadableTurn();
         flushPendingReadableTurns();
         await flushTranscript();
@@ -1349,9 +1432,15 @@ fastify.register(async (instance) => {
       return result;
     }
 
+    function queueCrmWrite(values) {
+      const result = crmWriteChain.then(() => updateCrmFromConversation(values));
+      crmWriteChain = result.catch(() => {});
+      return result;
+    }
+
     async function applyCrmUpdate(decision) {
       const crm = normalizeCrm(decision.crm || {});
-      if (crm.serviceZip) knownServiceZip = crm.serviceZip;
+      if (crm.serviceZip && !knownServiceZip) knownServiceZip = crm.serviceZip;
       // Scheduling fields are written together in flushPendingVisit, not separately.
 
       const meaningful = Object.fromEntries(
@@ -1372,7 +1461,7 @@ fastify.register(async (instance) => {
       if (signature === lastCrmSignature) return;
 
       try {
-        await updateCrmFromConversation({
+        await queueCrmWrite({
           jobNumber: currentJobNumber,
           customerId: currentCustomerId,
           ...meaningful,
@@ -1526,6 +1615,7 @@ fastify.register(async (instance) => {
       if (maybeAnnounceServiceFee(decision, turnId, true)) return true;
       if (!knownServiceZip && !zipWrapupAttempted) {
         zipWrapupAttempted = true;
+        pendingField = 'service_zip';
         const lang = decision.crm?.preferred_language;
         const question = lang === 'ru' ? 'И ещё уточните, пожалуйста, ZIP-код адреса, куда нужен выезд.'
           : lang === 'es' ? 'Antes de terminar, ¿cuál es el código postal de la dirección del servicio?'
@@ -1590,7 +1680,7 @@ fastify.register(async (instance) => {
       }, EXTRA_TIME_AFTER_CALLBACK_DECLINE_MS);
     }
 
-    function buildRouterContext(currentTurnText) {
+    function buildRouterContext(currentTurnText, expectedField = customerTurnField, zipAnswer = null) {
       return `
 CURRENT CALL STATE:
 ${isOutboundTest ? outboundTest.context : "Inbound customer service call."}
@@ -1608,6 +1698,8 @@ Latest window start/end minutes: ${currentVisit?.start ?? -1}/${currentVisit?.en
 Latest computed price band: ${currentVisit?.band || 'unknown'}
 Both rate options previously disclosed (router observation): ${bothRatesAlreadyExplained ? 'yes' : 'not established'}
 Known service ZIP (from this intake): ${knownServiceZip || '(missing)'}
+EXPECTED INTAKE FIELD for this customer turn: ${expectedField || '(none)'}
+Backend ZIP capture result: ${zipAnswer?.kind || '(not evaluated)'}
 A default CRM fee is provisional; it does not mean the fee was disclosed or accepted. Routine updates to the current unconfirmed request do not require existing-Job lookup or transfer.
 No appointment time is confirmed by backend yet. Any caller-provided time is a preference/request only.
 No guaranteed appointment confirmation timeframe is configured.
@@ -1810,12 +1902,47 @@ Resolve the backend request using only verified call state and known business ru
       }
     }
 
-    async function routeCustomerTurn(turnId, turnText, trigger) {
+    function persistCapturedZip(zip, turnId) {
+      knownServiceZip = zip;
+      zipCaptureTurnId = turnId;
+      zipRetryCount = 0;
+      if (!currentJobNumber || !currentCustomerId) {
+        pendingCrm = mergePendingCrm(pendingCrm, {serviceZip:zip});
+        return;
+      }
+      const jobNumber = currentJobNumber;
+      zipSaveChain = queueCrmWrite({jobNumber,customerId:currentCustomerId,serviceZip:zip})
+        .then(() => console.log(`Intake ZIP saved: Job #${jobNumber}`))
+        .catch(error => console.error('Intake ZIP save error:',error.code || error.name));
+    }
+
+    function maybeRetryZip(turnId, decision, answer, slot) {
+      if (slot !== 'service_zip' || !['partial','invalid'].includes(answer.kind) ||
+          decision.explicit_end_request || decision.action !== 'continue' || !decision.service_intake_active || zipRetryCount >= 2) return;
+      const at = lastCustomerTranscriptAt;
+      if (zipRetryTimer) clearTimeout(zipRetryTimer);
+      zipRetryTimer = setTimeout(() => {
+        zipRetryTimer = null;
+        if (shuttingDown || transferInProgress || twilioHangupRequested || delegationInFlight || currentCustomerTurnId !== turnId || customerTurnBuffer.trim() ||
+            lastCustomerTranscriptAt !== at || Math.max(lastAssistantAudioAt,lastAssistantTranscriptAt) > at) return;
+        zipRetryCount++;
+        pendingField = 'service_zip';
+        const lang = decision.crm?.preferred_language;
+        const question = lang === 'ru' ? 'Повторите, пожалуйста, весь пятизначный ZIP-код.' : lang === 'es' ? '¿Puede repetir el código postal completo de cinco dígitos?' : 'Could you repeat the full five-digit ZIP code, please?';
+        console.log(`Intake ZIP retry: Job #${currentJobNumber || '?'}`);
+        send({type:'session.commentary.append',delegation_id:null,content:question});
+      }, 1800);
+    }
+
+    async function routeCustomerTurn(turnId, turnText, trigger, slot, zipAnswer) {
       if (!turnText || transferInProgress || twilioHangupRequested || shuttingDown) return;
       try {
         const requestTime = new Date();
-        const decision = await routeCallIntent(buildRouterContext(turnText));
+        const decision = await routeCallIntent(buildRouterContext(turnText, slot, zipAnswer));
+        if (shuttingDown || twilioHangupRequested || transferInProgress) return;
+        protectZipDecision(decision, slot, zipAnswer, knownServiceZip, turnId < zipCaptureTurnId, turnText);
         await applySemanticDecision(decision, turnId, trigger, requestTime);
+        maybeRetryZip(turnId, decision, zipAnswer, slot);
       } catch (error) {
         console.error('Semantic router error:', error);
       }
@@ -1826,24 +1953,33 @@ Resolve the backend request using only verified call state and known business ru
       const turnId = currentCustomerTurnId;
       const turnText = customerTurnBuffer.trim();
       if (!turnText || turnId <= lastRoutedCustomerTurnId) return;
-
+      const slot = customerTurnField;
+      const zipAnswer = parseZipAnswer(turnText, slot);
+      if (zipAnswer.kind === 'complete') {
+        persistCapturedZip(zipAnswer.zip, turnId);
+        if (pendingField === 'service_zip') pendingField = null;
+      } else if (slot === 'service_zip' && ['partial','invalid'].includes(zipAnswer.kind)) {
+        console.log(`Intake ZIP ${zipAnswer.kind}: Job #${currentJobNumber || '?'}`);
+      } else if (slot !== 'service_zip' && pendingField === slot) {
+        pendingField = null;
+      }
       lastRoutedCustomerTurnId = turnId;
       lastCompletedCustomerTurnId = turnId;
       lastCompletedCustomerTurnText = turnText;
       customerTurnBuffer = '';
-
+      customerTurnField = null;
       queueReadableTurn('customer', turnText, makeReadableTurnKey('customer', turnId));
       routerChain = routerChain
-        .then(() => routeCustomerTurn(turnId, turnText, trigger))
+        .then(() => routeCustomerTurn(turnId, turnText, trigger, slot, zipAnswer))
         .catch((error) => console.error('Router chain error:', error));
     }
 
     function scheduleCustomerTurnRouting() {
       clearCustomerTurnTimer();
-      customerTurnTimer = setTimeout(
-        () => finalizeCustomerTurn('turn-watchdog'),
-        CUSTOMER_TURN_DEBOUNCE_MS
-      );
+      const answer = parseZipAnswer(customerTurnBuffer, customerTurnField);
+      const delay = answer.kind === 'partial' ? ZIP_PARTIAL_DEBOUNCE_MS :
+        answer.kind === 'complete' ? ZIP_COMPLETE_DEBOUNCE_MS : CUSTOMER_TURN_DEBOUNCE_MS;
+      customerTurnTimer = setTimeout(() => finalizeCustomerTurn('turn-watchdog'), delay);
     }
 
     function resetSilenceState(reason = null) {
@@ -2047,7 +2183,16 @@ Resolve the backend request using only verified call state and known business ru
         if (event.type === 'session.input_transcript.delta') {
           console.log('Customer:', event.delta);
           if (feeFallbackTimer) clearTimeout(feeFallbackTimer);
+          if (zipRetryTimer) clearTimeout(zipRetryTimer);
+          zipRetryTimer = null;
           feeFallbackTimer = null;
+          if (customerTurnBuffer.length === 0) {
+            const detected = detectPendingIntakeField(lastAssistantQuestionText);
+            if (detected !== undefined) pendingField = detected;
+            customerTurnField = pendingField;
+            lastAssistantQuestionText = '';
+            if (customerTurnField) console.log(`Intake pending field: ${customerTurnField}`);
+          }
           finalizeAssistantReadableTurn();
           lastCustomerTranscriptAt = Date.now();
           cancelPendingSilenceEnd();
@@ -2086,6 +2231,7 @@ Resolve the backend request using only verified call state and known business ru
           );
           appendConversationDelta('assistant', event.delta);
           assistantReadableBuffer += event.delta;
+          lastAssistantQuestionText = (lastAssistantQuestionText + (event.delta || '')).slice(-1000);
           scheduleAssistantReadableTurn();
           return;
         }
@@ -2131,6 +2277,7 @@ Resolve the backend request using only verified call state and known business ru
               currentCustomerId = test.job.customer_id;
               currentJobNumber = test.job.job_number;
               hydrateVisit(test.job);
+              if (/^\d{5}$/.test(test.job.service_zip || '')) knownServiceZip = test.job.service_zip;
               callStartMs = Date.now();
               console.log(`Outbound test media linked: Job #${currentJobNumber}`);
               streamAuthorized = true;
@@ -2166,11 +2313,12 @@ Resolve the backend request using only verified call state and known business ru
               currentJobNumber = job.job_number;
               flushPendingReadableTurns();
               hydrateVisit(job);
+              if (!knownServiceZip && /^\d{5}$/.test(job.service_zip || '')) knownServiceZip = job.service_zip;
               console.log(`CRM job ready: #${job.job_number}`);
 
               if (pendingCrm) {
                 try {
-                  await updateCrmFromConversation({
+                  await queueCrmWrite({
                     jobNumber: currentJobNumber,
                     customerId: currentCustomerId,
                     ...pendingCrm,
@@ -2237,7 +2385,7 @@ async function start() {
     await fastify.listen({ port: PORT, host: '0.0.0.0' });
     console.log(`AI Call Center listening on port ${PORT}`);
     console.log('Thumbtack endpoint: /thumbtack/webhook');
-    console.log('Intake policy v3.5: visit windows, nullable fee, single voice intake enabled');
+    console.log('Intake policy v3.6: visit windows, nullable fee, pending fields and ZIP capture enabled');
     console.log('Thumbtack parser version: 3.1');
     void logThumbtackCrmCoverage().catch((error) =>
       console.warn('Thumbtack CRM coverage unavailable:', error.code || error.name));
