@@ -18,6 +18,7 @@ import {
   upsertThumbtackLead,
   saveThumbtackMessage,
   saveThumbtackWebhookEvent,
+  pool,
 } from './db.js';
 
 import {
@@ -50,7 +51,7 @@ if (!OWNER_PHONE_NUMBER) throw new Error('Missing OWNER_PHONE_NUMBER.');
 const MODEL = 'gpt-live-1';
 const ROUTER_MODEL = 'gpt-6-luna';
 const VOICE = 'marin';
-const USER_AGENT = `sv-ai-call-center/3.0-policy-${BUSINESS_POLICY_VERSION}`;
+const USER_AGENT = `sv-ai-call-center/3.1-thumbtack-policy-${BUSINESS_POLICY_VERSION}`;
 const PORT = process.env.PORT || 5050;
 const BUSINESS_TIMEZONE = BUSINESS.timezone;
 
@@ -368,7 +369,7 @@ function normalizeUsPhone(value) {
   const digits = raw.replace(/\D/g, '');
   if (digits.length === 10) return `+1${digits}`;
   if (digits.length === 11 && digits.startsWith('1')) return `+${digits}`;
-  if (raw.startsWith('+') && digits.length >= 10) return `+${digits}`;
+  if (raw.startsWith('+') && digits.length >= 10 && digits.length <= 15 && /^[+\d\s().-]+$/.test(raw)) return `+${digits}`;
   return '';
 }
 
@@ -383,32 +384,45 @@ function safeJsonText(value, maxLength = 1200) {
   }
 }
 
-function deepFindObjectWithKey(root, key, depth = 0, seen = new Set()) {
-  if (!root || typeof root !== 'object' || depth > 7 || seen.has(root)) return null;
-  seen.add(root);
-  if (Object.prototype.hasOwnProperty.call(root, key)) return root;
-  for (const value of Object.values(root)) {
-    if (value && typeof value === 'object') {
-      const found = deepFindObjectWithKey(value, key, depth + 1, seen);
-      if (found) return found;
-    }
+// Thumbtack IDs are decimal strings. Never round a 64-bit ID through Number.
+function thumbtackId(...values) {
+  for (const value of values) {
+    if (typeof value === 'string' && /^\d+$/.test(value.trim())) return value.trim();
+    if (typeof value === 'number' && Number.isSafeInteger(value) && value > 0) return String(value);
   }
-  return null;
+  return '';
 }
 
-function deepFindValue(root, keys, depth = 0, seen = new Set()) {
-  if (!root || typeof root !== 'object' || depth > 7 || seen.has(root)) return undefined;
-  seen.add(root);
-  for (const key of keys) {
-    if (Object.prototype.hasOwnProperty.call(root, key) && root[key] != null) return root[key];
-  }
-  for (const value of Object.values(root)) {
-    if (value && typeof value === 'object') {
-      const found = deepFindValue(value, keys, depth + 1, seen);
-      if (found !== undefined) return found;
+function asRecord(value) {
+  return value && typeof value === 'object' && !Array.isArray(value) ? value : {};
+}
+
+function thumbtackRecords(root) {
+  const entries = [];
+  const seen = new Set();
+  function visit(value, path, depth) {
+    const record = asRecord(value);
+    if (record !== value || seen.has(record) || depth > 5) return;
+    seen.add(record);
+    entries.push({ record, path });
+    for (const key of ['data', 'payload', 'event', 'negotiation', 'lead', 'message']) {
+      visit(record[key], `${path}.${key}`, depth + 1);
     }
   }
-  return undefined;
+  visit(root, 'root', 0);
+  return entries;
+}
+
+function negotiationIdOf(record) {
+  return thumbtackId(record.negotiationID, record.negotiationId);
+}
+
+function messageIdOf(record) {
+  return thumbtackId(record.messageID, record.messageId);
+}
+
+function countFields(record, fields) {
+  return fields.filter((key) => record[key] != null && record[key] !== '').length;
 }
 
 function normalizeBasicAuthValue(value) {
@@ -442,26 +456,36 @@ function isThumbtackWebhookAuthorized(request) {
   }
 }
 
+function zipText(...values) {
+  for (const value of values) {
+    const text = typeof value === 'number' && Number.isInteger(value)
+      ? String(value).padStart(5, '0') : cleanText(value);
+    if (/^\d{5}(?:-\d{4})?$/.test(text)) return text;
+  }
+  return '';
+}
+
 function buildAddressFromLocation(location) {
-  if (!location || typeof location !== 'object') return '';
+  const address = asRecord(location.address);
   const line1 = firstText(
-    location.addressLine1,
-    location.address1,
-    location.streetAddress,
-    location.street,
-    location.line1
+    location.addressLine1, location.address1, location.streetAddress,
+    location.street, location.line1, location.address,
+    address.addressLine1, address.streetAddress, address.line1
   );
-  const line2 = firstText(location.addressLine2, location.address2, location.unit, location.line2);
-  const city = firstText(location.city);
-  const state = firstText(location.state, location.region);
-  const zip = firstText(location.zipCode, location.zip, location.postalCode);
+  if (!line1) return ''; // City/ZIP alone is not a dispatchable street address.
+  const line2 = firstText(location.addressLine2, location.address2, location.unit,
+    location.line2, address.addressLine2, address.unit);
+  const city = firstText(location.city, address.city);
+  const state = firstText(location.state, location.region, address.state);
+  const zip = zipText(location.zipCode, location.zip, location.postalCode, address.zipCode);
   return [line1, line2, city, state, zip].filter(Boolean).join(', ');
 }
 
 function buildThumbtackProblemSummary(lead) {
-  const details = lead?.details;
-  if (!Array.isArray(details) || !details.length) return '';
   const pieces = [];
+  const description = firstText(lead.description, lead.projectDescription, lead.problemDescription);
+  if (description) pieces.push(description);
+  const details = Array.isArray(lead.details) ? lead.details : [];
   for (const item of details) {
     if (!item || typeof item !== 'object') continue;
     const question = firstText(item.question, item.name, item.label);
@@ -469,140 +493,145 @@ function buildThumbtackProblemSummary(lead) {
     if (question && answer) pieces.push(`${question}: ${answer}`);
     else if (answer) pieces.push(answer);
   }
-  return pieces.join(' | ').slice(0, 2000);
+  return [...new Set(pieces)].join(' | ').slice(0, 2000);
 }
 
 function extractThumbtackWebhook(body) {
-  const root = body && typeof body === 'object' ? body : {};
+  const root = asRecord(body);
+  const records = thumbtackRecords(root);
   const eventType = firstText(
-    root.eventType,
-    root.event_type,
-    root.type,
-    root.event?.type,
-    root.data?.eventType,
-    root.data?.type
+    root.eventType, root.event_type, root.type, root.event,
+    root.event?.eventType, root.event?.type, root.data?.eventType, root.data?.type
   );
-
-  const messageObject =
-    deepFindObjectWithKey(root, 'messageID') ||
-    deepFindObjectWithKey(root, 'messageId');
-
-  const leadObject =
-    deepFindObjectWithKey(root, 'negotiationID') ||
-    deepFindObjectWithKey(root, 'negotiationId');
-
-  const messageId = firstText(
-    messageObject?.messageID,
-    messageObject?.messageId,
-    deepFindValue(root, ['messageID', 'messageId'])
-  );
-
-  const negotiationId = firstText(
-    messageObject?.negotiationID,
-    messageObject?.negotiationId,
-    leadObject?.negotiationID,
-    leadObject?.negotiationId,
-    deepFindValue(root, ['negotiationID', 'negotiationId'])
-  );
-
-  const eventId = firstText(
-    root.eventID,
-    root.eventId,
-    root.id,
-    root.event?.id
-  );
-
+  const eventId = firstText(root.eventID, root.eventId, root.event?.id, root.id)
+    || thumbtackId(root.eventID, root.eventId, root.event?.id);
   let kind = 'unknown';
-  if (/^message/i.test(eventType) || messageId) kind = 'message';
-  else if (/^negotiation/i.test(eventType) || negotiationId) kind = 'lead';
 
+  // Explicit event type wins; a lead may contain embedded message metadata.
+  if (/^message/i.test(eventType)) kind = 'message';
+  else if (/^negotiation/i.test(eventType)) kind = 'lead';
+  else if (!eventType) {
+    if (records.some(({ record }) => messageIdOf(record))) kind = 'message';
+    else if (records.some(({ record }) => negotiationIdOf(record))) kind = 'lead';
+  }
+
+  // Only inspect recognized envelope/entity paths, never search arbitrary
+  // customer answers or message history for IDs or contact information.
+  const isMessage = kind === 'message';
+  const candidates = kind === 'unknown' ? [] : records
+    .filter(({ record, path }) => isMessage ? messageIdOf(record) :
+      negotiationIdOf(record) && !messageIdOf(record) && !/\.message(?:\.|$)/.test(path))
+    .map(({ record, path }) => ({
+      record, path,
+      score: countFields(record, isMessage
+        ? ['negotiationID', 'negotiationId', 'text', 'from', 'sender', 'body', 'sentAt', 'customer']
+        : ['customer', 'business', 'category', 'details', 'description', 'location',
+           'status', 'leadPrice', 'leadPriceBreakdown', 'schedulingPreference']) * 10
+        + (path === 'root.data' ? 2 : 0)
+        + (/\.(negotiation|lead|message)$/.test(path) ? 1 : 0)
+    }))
+    .sort((a, b) => b.score - a.score);
+
+  const selected = candidates[0] || null;
+  const entity = selected?.record || {};
+  const messageId = isMessage ? messageIdOf(entity) : '';
+  const negotiationId = kind === 'unknown' ? '' : negotiationIdOf(entity)
+    || (isMessage ? negotiationIdOf(asRecord(entity.negotiation)) : '')
+    || (isMessage ? negotiationIdOf(asRecord(root.data)) || negotiationIdOf(root) : '');
   return {
-    root,
-    eventType: eventType || (kind === 'message' ? 'MessageEvent' : kind === 'lead' ? 'NegotiationEvent' : 'UnknownEvent'),
-    eventId,
-    messageId,
-    negotiationId,
-    kind,
-    messageObject: messageObject || null,
-    leadObject: leadObject || null,
+    root, eventType: eventType || (isMessage ? 'MessageEvent' : kind === 'lead' ? 'NegotiationEvent' : 'UnknownEvent'),
+    eventId, messageId, negotiationId, kind,
+    entityPath: selected?.path || 'none',
+    messageObject: isMessage ? entity : null,
+    leadObject: kind === 'lead' ? entity : null,
   };
 }
 
 function thumbtackEventKey(parsed) {
   if (parsed.eventId) return parsed.eventId;
-  const stable = JSON.stringify(parsed.root || {});
-  const hash = crypto.createHash('sha256').update(stable).digest('hex');
+  const hash = crypto.createHash('sha256').update(JSON.stringify(parsed.root || {})).digest('hex');
   return [parsed.eventType, parsed.negotiationId || '', parsed.messageId || '', hash].join(':');
 }
 
 function parseThumbtackLead(parsed) {
-  const lead = parsed.leadObject || parsed.root;
-  const customer = lead?.customer && typeof lead.customer === 'object' ? lead.customer : {};
-  const business = lead?.business && typeof lead.business === 'object' ? lead.business : {};
-  const category = lead?.category && typeof lead.category === 'object' ? lead.category : {};
-  const location =
-    (customer.location && typeof customer.location === 'object' && customer.location) ||
-    (lead.location && typeof lead.location === 'object' && lead.location) ||
-    {};
+  const lead = asRecord(parsed.leadObject);
+  const customer = asRecord(lead.customer);
+  const business = asRecord(lead.business);
+  const category = asRecord(lead.category);
+  const location = [lead.serviceAddress, lead.location, customer.location]
+    .map(asRecord).find((item) => Object.keys(item).length) || {};
+  const address = asRecord(location.address);
 
-  const customerId = firstText(customer.customerID, customer.customerId);
-  const displayName = firstText(customer.displayName, customer.name, lead.customerName);
-  const phone = normalizeUsPhone(
-    firstText(
-      customer.phoneNumber,
-      customer.phone,
-      customer.contact?.phoneNumber,
-      lead.phoneNumber,
-      lead.phone
-    )
-  );
-
-  const city = firstText(location.city);
-  const state = firstText(location.state, location.region);
-  const zipCode = firstText(location.zipCode, location.zip, location.postalCode);
-  const serviceAddress = buildAddressFromLocation(location) || [city, state, zipCode].filter(Boolean).join(', ');
-
-  const requestedTimeValue =
-    lead.schedulingPreference ??
-    lead.schedulingPreferences ??
-    lead.schedulePreference ??
-    lead.schedule ??
-    lead.availability ??
-    lead.preferredTime ??
-    null;
-
-  const leadPrice = lead.leadPriceBreakdown ?? lead.leadPrice ?? null;
+  const displayName = firstText(customer.displayName, customer.name,
+    [cleanText(customer.firstName), cleanText(customer.lastName)].filter(Boolean).join(' '),
+    lead.customerName);
+  const phone = normalizeUsPhone(firstText(customer.phoneNumber, customer.phone,
+    customer.contact?.phoneNumber, lead.phoneNumber, lead.phone));
+  const city = firstText(location.city, address.city);
+  const state = firstText(location.state, location.region, address.state);
+  const zipCode = zipText(location.zipCode, location.zip, location.postalCode, address.zipCode);
+  const serviceAddress = firstText(lead.serviceAddress, buildAddressFromLocation(location));
+  const requestedTimeValue = lead.schedulingPreference ?? lead.schedulingPreferences
+    ?? lead.schedulePreference ?? lead.schedule ?? lead.availability ?? lead.preferredTime ?? null;
 
   return {
     negotiationId: parsed.negotiationId,
-    businessId: firstText(business.businessID, business.businessId, lead.businessID, lead.businessId),
+    businessId: thumbtackId(business.businessID, business.businessId, lead.businessID, lead.businessId),
     thumbtackStatus: firstText(lead.status),
-    categoryName: firstText(category.name, lead.categoryName),
-    thumbtackCustomerId: customerId,
+    categoryName: firstText(category.name, lead.categoryName, lead.category),
+    thumbtackCustomerId: thumbtackId(customer.customerID, customer.customerId),
     customerDisplayName: displayName,
     phoneE164: phone,
-    city,
-    state,
-    zipCode,
-    serviceAddress,
+    city, state, zipCode, serviceAddress,
     problemSummary: buildThumbtackProblemSummary(lead),
     requestedTimeText: safeJsonText(requestedTimeValue, 1000),
-    leadPrice,
+    leadPrice: lead.leadPriceBreakdown ?? lead.leadPrice ?? null,
     rawPayload: parsed.root,
   };
 }
 
 function parseThumbtackMessage(parsed) {
-  const message = parsed.messageObject || parsed.root;
-  const customer = message?.customer && typeof message.customer === 'object' ? message.customer : {};
+  const message = asRecord(parsed.messageObject);
+  const sender = firstText(message.from, message.sender, message.author,
+    message.from?.role, message.sender?.role, message.author?.role);
+  const sentAt = firstText(message.sentAt, message.createTime, message.createdAt);
   return {
     messageId: parsed.messageId,
     negotiationId: parsed.negotiationId,
-    sender: firstText(message.from, message.sender, message.author, customer.displayName),
-    text: firstText(message.text, message.message, message.body),
-    sentAt: firstText(message.sentAt, message.createTime, message.createdAt) || null,
+    sender,
+    text: firstText(message.text, message.message, message.body, message.content?.text, message.body?.text),
+    sentAt: sentAt && Number.isFinite(Date.parse(sentAt)) ? sentAt : null,
     rawPayload: parsed.root,
   };
+}
+
+function logThumbtackCoverage(parsed, values, kind) {
+  // Values are intentionally omitted: Render logs are not a customer database.
+  const fields = kind === 'lead'
+    ? ['customerDisplayName', 'thumbtackCustomerId', 'phoneE164', 'categoryName',
+       'zipCode', 'serviceAddress', 'problemSummary', 'requestedTimeText', 'leadPrice']
+    : ['sender', 'text', 'sentAt'];
+  const present = fields.filter((field) => values[field] != null && values[field] !== '');
+  const missing = fields.filter((field) => !present.includes(field));
+  console.log(`Thumbtack ${kind} fields: path=${parsed.entityPath} present=${present.join(',') || 'none'} missing=${missing.join(',') || 'none'}`);
+}
+
+async function logThumbtackCrmCoverage() {
+  const result = await pool.query(`
+    SELECT
+      (SELECT COUNT(*) FROM jobs WHERE source = 'thumbtack') AS jobs,
+      (SELECT COUNT(*) FROM jobs WHERE source = 'thumbtack' AND thumbtack_placeholder) AS placeholders,
+      (SELECT COUNT(*) FROM thumbtack_leads) AS leads,
+      (SELECT COUNT(*) FROM thumbtack_leads WHERE NULLIF(BTRIM(customer_display_name), '') IS NOT NULL) AS names,
+      (SELECT COUNT(*) FROM thumbtack_leads WHERE NULLIF(BTRIM(phone_e164), '') IS NOT NULL) AS phones,
+      (SELECT COUNT(*) FROM thumbtack_leads WHERE NULLIF(BTRIM(category_name), '') IS NOT NULL) AS categories,
+      (SELECT COUNT(*) FROM jobs WHERE source = 'thumbtack' AND NULLIF(BTRIM(problem_summary), '') IS NOT NULL) AS problems,
+      (SELECT COUNT(*) FROM thumbtack_leads WHERE NULLIF(BTRIM(zip_code), '') IS NOT NULL) AS zips,
+      (SELECT COUNT(*) FROM thumbtack_messages) AS messages,
+      (SELECT COUNT(*) FROM thumbtack_messages WHERE job_number IS NULL) AS unlinked_messages,
+      (SELECT COUNT(*) FROM thumbtack_messages WHERE NULLIF(BTRIM(text), '') IS NOT NULL) AS messages_with_text
+  `);
+  console.log('Thumbtack CRM coverage:', JSON.stringify(result.rows[0]));
 }
 
 async function routeCallIntent(contextText) {
@@ -712,10 +741,19 @@ fastify.post('/thumbtack/webhook', async (request, reply) => {
       `${parsed.messageId ? ` message=${parsed.messageId}` : ''}`
     );
 
+    await saveThumbtackWebhookEvent({
+      eventKey,
+      eventType: parsed.eventType,
+      negotiationId: parsed.negotiationId || null,
+      messageId: parsed.messageId || null,
+      rawPayload: body,
+    });
+
     let jobNumber = null;
 
     if (parsed.kind === 'lead' && parsed.negotiationId) {
       const lead = parseThumbtackLead(parsed);
+      logThumbtackCoverage(parsed, lead, 'lead');
       const result = await upsertThumbtackLead(lead);
       jobNumber = result.job?.job_number || null;
 
@@ -726,6 +764,7 @@ fastify.post('/thumbtack/webhook', async (request, reply) => {
       );
     } else if (parsed.kind === 'message' && parsed.messageId && parsed.negotiationId) {
       const message = parseThumbtackMessage(parsed);
+      logThumbtackCoverage(parsed, message, 'message');
       const result = await saveThumbtackMessage(message);
       jobNumber = result.jobNumber || null;
 
@@ -736,14 +775,6 @@ fastify.post('/thumbtack/webhook', async (request, reply) => {
     } else {
       console.log(`Thumbtack webhook stored as raw event only: ${parsed.eventType}`);
     }
-
-    await saveThumbtackWebhookEvent({
-      eventKey,
-      eventType: parsed.eventType,
-      negotiationId: parsed.negotiationId || null,
-      messageId: parsed.messageId || null,
-      rawPayload: body,
-    });
 
     return reply.code(200).send({ ok: true, jobNumber });
   } catch (error) {
@@ -2025,6 +2056,9 @@ async function start() {
     await fastify.listen({ port: PORT, host: '0.0.0.0' });
     console.log(`AI Call Center listening on port ${PORT}`);
     console.log('Thumbtack endpoint: /thumbtack/webhook');
+    console.log('Thumbtack parser version: 3.1');
+    void logThumbtackCrmCoverage().catch((error) =>
+      console.warn('Thumbtack CRM coverage unavailable:', error.code || error.name));
   } catch (error) {
     console.error('Startup error:', error);
     process.exit(1);
