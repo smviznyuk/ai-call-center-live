@@ -306,6 +306,17 @@ export async function initDatabase() {
       )
     `);
 
+    // Existing databases may predate these transcript metadata columns.
+    // CREATE TABLE IF NOT EXISTS does not upgrade existing tables.
+    // Keep the columns nullable so historical rows are preserved.
+    await client.query(`
+      ALTER TABLE transcript_chunks
+        ADD COLUMN IF NOT EXISTS start_ms BIGINT,
+        ADD COLUMN IF NOT EXISTS end_ms BIGINT,
+        ADD COLUMN IF NOT EXISTS event_id TEXT,
+        ADD COLUMN IF NOT EXISTS openai_session_id TEXT
+    `);
+
     await client.query(`
       CREATE INDEX IF NOT EXISTS transcript_chunks_job_number_id_idx
       ON transcript_chunks (job_number, id)
@@ -409,6 +420,7 @@ export async function initDatabase() {
     const recovered = await recoverThumbtackLinks(client);
 
     await client.query('COMMIT');
+    console.log('Database migration: transcript_chunks metadata columns ready');
     console.log('Database initialized');
     console.log(`Thumbtack recovery: ${recovered.created} placeholder Jobs, ${recovered.linked} messages linked`);
   } catch (error) {
