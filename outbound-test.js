@@ -94,7 +94,7 @@ export function createOutboundTest({pool, env=process.env, fetchImpl=globalThis.
       const recent=(await client.query(`SELECT attempt_id FROM outbound_owner_tests WHERE created_at>NOW()-INTERVAL '30 seconds' OR (created_at>NOW()-INTERVAL '8 minutes' AND (twilio_status IS NULL OR NOT (twilio_status=ANY($1::text[]))) AND dispatch_state<>'rejected') LIMIT 1`,[TERMINAL])).rows[0];
       if (recent) { await client.query('COMMIT'); return {busy:true}; }
       const customer=(await client.query("INSERT INTO customers(name) VALUES ('OUTBOUND TEST - Alex') RETURNING id")).rows[0];
-      const job=(await client.query(`INSERT INTO jobs(customer_id,source,status,category,problem_summary,service_fee_cents) VALUES ($1,'phone','open','hvac','TEST ONLY - AC running but not cooling',9500) RETURNING job_number`,[customer.id])).rows[0];
+      const job=(await client.query(`INSERT INTO jobs(customer_id,source,status,category,problem_summary,service_fee_cents) VALUES ($1,'phone','open','hvac','TEST ONLY - AC running but not cooling',NULL) RETURNING job_number`,[customer.id])).rows[0];
       const row=(await client.query('INSERT INTO outbound_owner_tests(attempt_id,job_number) VALUES ($1,$2) RETURNING *',[id,job.job_number])).rows[0];
       await client.query(`INSERT INTO job_events(job_number,event_type,details) VALUES($1,'outbound_owner_test_created',$2::jsonb)`,[job.job_number,JSON.stringify({test:true,attemptId:id})]);
       await client.query('COMMIT'); return {row};
