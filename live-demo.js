@@ -52,7 +52,7 @@ if (!OWNER_PHONE_NUMBER) throw new Error('Missing OWNER_PHONE_NUMBER.');
 const MODEL = 'gpt-live-1';
 const ROUTER_MODEL = 'gpt-6-luna';
 const VOICE = 'marin';
-const USER_AGENT = `sv-ai-call-center/3.3-outbound-test-policy-${BUSINESS_POLICY_VERSION}`;
+const USER_AGENT = `sv-ai-call-center/3.4-outbound-intake-policy-${BUSINESS_POLICY_VERSION}`;
 const PORT = process.env.PORT || 5050;
 const BUSINESS_TIMEZONE = BUSINESS.timezone;
 
@@ -127,7 +127,12 @@ Understand meaning, not keywords. Transcripts may contain fragments, ASR errors,
 NORMAL INTAKE:
 Mia handles ordinary service intake conversationally. Missing CRM fields alone are NOT a reason to interrupt with clarify.
 For incomplete but normal service intake, prefer action=continue.
-Do not send duplicate questions that Mia already asked.
+- Do not send duplicate questions that Mia already asked.
+- A correction or change to the preference of the current unconfirmed request is ordinary service intake. It is NOT an existing-customer change requiring a transfer, including on an outbound test. Do not transfer merely because the customer asks when the exact time will be confirmed.
+- service_intake_active=true only if the caller is actively arranging service on this call (including a test lead when the caller agrees to discuss it); false for declined service, sales, scams, unrelated questions, or wrong numbers.
+- explicit_end_request=true only for a clear request to end, goodbye, refusal to continue or to stop calling. A simple okay/thanks in response to Mia's premature closing is NOT necessarily an explicit end request.
+- fee_disclosed_for_request=true only if Mia's actual transcript already states the fee for the latest requested time; for off-hours or ambiguous requests it must also explain the regular-hours $95 option and ask which option the customer prefers. Do not infer disclosure from policy or database values. Check the newest preference and actual spoken transcript.
+- current_request_update=true only for routine changes to this same unconfirmed intake, never for a request involving another existing job, a complaint, or a request for a human. For immediate danger, service_intake_active=false until safety is addressed; do not encourage waiting.
 
 APPOINTMENT EXTRACTION:
 - Requested/preferred time is NOT a confirmed appointment.
@@ -139,9 +144,10 @@ APPOINTMENT EXTRACTION:
 - A goodbye or acknowledgment alone does not change the requested time or urgency; preserve the previously known request.
 Examples: 6 AM=360; 8 AM=480; 10 AM=600; 6 PM=1080; 7:30 PM=1170.
 - Use the newest customer correction.
-- should_announce_fee=true only when the CURRENT CUSTOMER TURN proposes/changes a sufficiently exact visit time or directly asks about the fee for a sufficiently exact time.
+- should_announce_fee=true when the current customer turn proposes or changes a visit time, including a broad window, or asks about the fee. Do not wait for an explicit pricing question.
+- requested_fee_band: regular if the requested window is entirely 8 AM to before 6 PM; off_hours if entirely before 8 AM or at/after 6 PM; ambiguous if it can fall in both; unknown if no visit preference exists. Do not invent clock minutes for a broad window. Preserve the latest known preference on acknowledgments or goodbyes. Exact times are priced by the application.
 - Do not decide the fee amount yourself; the application calculates it deterministically.
-- If a broad window crosses the 8 AM pricing boundary and the caller asks about price, action=clarify with one short question such as: "Would you prefer before 8 AM or 8 AM or later?"
+- If a broad window crosses either pricing boundary, the voice assistant should state both fee options and ask which range the caller prefers. Do not send a duplicate clarification.
 
 INTENTS:
 service_request: normal HVAC/plumbing service request.
@@ -190,7 +196,7 @@ problem_summary: one concise factual sentence, empty if unknown.
 equipment_type: concise equipment/fixture type, empty if unknown.
 urgency: emergency only for genuinely urgent conditions or a sufficiently exact requested time outside regular hours; normal for ordinary service; unknown if insufficient information. Do not classify vague "morning" as emergency.
 service_address: latest understood address; partial allowed; empty if unknown.
-service_zip: ZIP only; empty if unknown.
+service_zip: five-digit US service ZIP explicitly provided by the caller or trusted lead context; do not infer from street/city, empty if unknown.
 callback_at_caller_number: yes if caller agreed to use incoming number, no if explicitly refused, unknown otherwise.
 callback_phone: alternate callback number explicitly supplied by caller; empty otherwise.
 Never fabricate missing CRM values. Preserve customer corrections and use newest values.
@@ -242,6 +248,11 @@ const ROUTE_TOOL = {
       requested_time_minutes: { type: 'integer', minimum: -1, maximum: 1439 },
       requested_time_text: { type: 'string' },
       should_announce_fee: { type: 'boolean' },
+      requested_fee_band: { type: 'string', enum: ['regular', 'off_hours', 'ambiguous', 'unknown'] },
+      service_intake_active: { type: 'boolean' },
+      explicit_end_request: { type: 'boolean' },
+      fee_disclosed_for_request: { type: 'boolean' },
+      current_request_update: { type: 'boolean' },
       crm: {
         type: 'object',
         additionalProperties: false,
@@ -281,6 +292,11 @@ const ROUTE_TOOL = {
       'requested_time_minutes',
       'requested_time_text',
       'should_announce_fee',
+      'requested_fee_band',
+      'service_intake_active',
+      'explicit_end_request',
+      'fee_disclosed_for_request',
+      'current_request_update',
       'crm',
     ],
   },
@@ -302,6 +318,8 @@ ANTI-HANG RULE:
 - Never say "one moment", "let me check", "checking now", "hold on", or "let me look it up" unless a real tool is actively running.
 - If requested information is unavailable or a capability is disabled, immediately say that it is not confirmed/available and give the next useful step.
 - The spoken response should normally be no more than two short sentences.
+- Ordinary time changes or questions about confirmation of the current unconfirmed request require only a reply, never a transfer. No calendar lookup is needed. This includes the owner-only outbound test.
+- If the caller requests an off-hours visit, explain both $150 and $95 alternatives and ask which they prefer. For an active service request missing the service ZIP, ask for it before a routine closing. Honor explicit requests to end.
 
 RESULT TYPES:
 - reply: immediate safe answer based on known policy/state.
@@ -653,7 +671,7 @@ async function routeCallIntent(contextText) {
       reasoning: { effort: 'low' },
       tools: [ROUTE_TOOL],
       tool_choice: { type: 'function', name: 'route_call_intent' },
-      max_output_tokens: 700,
+      max_output_tokens: 1000,
     }),
   });
 
@@ -924,6 +942,10 @@ fastify.register(async (instance) => {
     let lastRequestedTimeMinutes = -1;
     let lastRequestedTimeText = '';
     let lastFeeAnnouncementKey = '';
+    let lastFeeOfferBand = 'unknown';
+    let feeWrapupAttempted = false;
+    let zipWrapupAttempted = false;
+    let knownServiceZip = '';
     let pendingCrm = null;
     let lastCrmSignature = '';
     let callbackOfferPending = false;
@@ -1279,7 +1301,7 @@ fastify.register(async (instance) => {
         equipmentType: toText(crm.equipment_type),
         urgency: crm.urgency || 'unknown',
         serviceAddress: toText(crm.service_address),
-        serviceZip: toText(crm.service_zip),
+        serviceZip: /^\d{5}(?:-\d{4})?$/.test(toText(crm.service_zip)) ? toText(crm.service_zip).slice(0, 5) : '',
         callbackAtCallerNumber:
           crm.callback_at_caller_number === 'yes'
             ? true
@@ -1301,6 +1323,7 @@ fastify.register(async (instance) => {
 
     async function applyCrmUpdate(decision) {
       const crm = normalizeCrm(decision.crm || {});
+      if (crm.serviceZip) knownServiceZip = crm.serviceZip;
       if (decision.requested_time_text) crm.requestedTimeText = decision.requested_time_text.trim();
 
       const meaningful = Object.fromEntries(
@@ -1393,22 +1416,68 @@ fastify.register(async (instance) => {
       }
     }
 
-    function maybeAnnounceServiceFee(decision, turnId) {
-      if (!decision.should_announce_fee) return;
-      const feeCents = getServiceFeeCents(decision.requested_time_minutes);
-      if (!feeCents) return;
+    function requestedFeeBand(decision) {
+      const fee = getServiceFeeCents(decision.requested_time_minutes);
+      if (fee === SERVICE_PRICING.regular.feeCents) return 'regular';
+      if (fee === SERVICE_PRICING.offHours.feeCents) return 'off_hours';
+      return ['regular', 'off_hours', 'ambiguous'].includes(decision.requested_fee_band)
+        ? decision.requested_fee_band : 'unknown';
+    }
 
-      const key = `${turnId}|${decision.requested_time_minutes}|${decision.requested_time_text}`;
-      if (key === lastFeeAnnouncementKey) return;
-      lastFeeAnnouncementKey = key;
+    function feeOfferText(band, language) {
+      const regular = SERVICE_PRICING.regular.feeCents / 100;
+      const off = SERVICE_PRICING.offHours.feeCents / 100;
+      const ru = language === 'ru', es = language === 'es';
+      if (band === 'regular') return ru
+        ? `Стоимость выезда в это время — $${regular}. При выполнении ремонта эта сумма засчитывается в его стоимость.`
+        : es ? `La visita en ese horario cuesta $${regular}. Se aplica al costo de la reparación si se realiza.`
+        : `The service call for that time is $${regular}, which goes toward the repair if you proceed.`;
+      if (band === 'off_hours') return ru
+        ? `Вне обычных часов выезд стоит $${off}. Если вам удобно подождать до обычных часов, с 8 утра до 6 вечера, выезд стоит $${regular}. Какой вариант вам подходит?`
+        : es ? `Fuera del horario regular, la visita cuesta $${off}. Si puede esperar al horario regular, de 8 a. m. a antes de las 6 p. m., cuesta $${regular}. ¿Qué opción prefiere?`
+        : `Just so you know, the after-hours service call is $${off}. If you can wait until regular hours, from 8 AM to before 6 PM, it's $${regular}. Which option works better for you?`;
+      return ru
+        ? `Выезд с 8 утра до 6 вечера стоит $${regular}, в остальное время — $${off}. Какое время вам подходит?`
+        : es ? `La visita de 8 a. m. a antes de las 6 p. m. cuesta $${regular}; fuera de ese horario, $${off}. ¿Qué horario prefiere?`
+        : `The service call is $${regular} from 8 AM to before 6 PM, and $${off} outside those hours. Which time works better for you?`;
+    }
 
-      const requestedText = decision.requested_time_text || 'that time';
-      const content =
-        feeCents === 15000
-          ? `I can note ${requestedText} as your preferred time. That's outside our regular service hours, so the service call is $150. We'll confirm the exact appointment time with you.`
-          : `I can note ${requestedText} as your preferred time. The service call for that time is $95. We'll confirm the exact appointment time with you.`;
+    function maybeAnnounceServiceFee(decision, turnId, wrappingUp = false) {
+      if (!decision.service_intake_active || decision.explicit_end_request || transferInProgress || shuttingDown || twilioHangupRequested) return false;
+      if (currentCustomerTurnId > turnId || customerTurnBuffer.trim()) return false;
+      const band = requestedFeeBand(decision);
+      if (band !== lastFeeOfferBand) {
+        lastFeeOfferBand = band;
+        lastFeeAnnouncementKey = '';
+        feeWrapupAttempted = false;
+      }
+      if (decision.fee_disclosed_for_request) return false;
+      if (!wrappingUp && !decision.should_announce_fee && band === 'unknown') return false;
+      if (wrappingUp ? feeWrapupAttempted : lastFeeAnnouncementKey === band) return false;
+      if (wrappingUp) feeWrapupAttempted = true;
+      lastFeeAnnouncementKey = band;
+      // One reminder per price band, with one additional chance at routine closing.
+      // Immediate danger takes priority; do not offer waiting when the router sees it.
+      if (/\b(gas smell|smell of gas|carbon monoxide|fire|smoke)\b/i.test(decision.crm?.problem_summary || '')) return false;
+      console.log(`Intake fee reminder: Job #${currentJobNumber || '?'} band=${band} wrapup=${wrappingUp}`);
+      send({ type: 'session.commentary.append', delegation_id: null, content: feeOfferText(band, decision.crm?.preferred_language) });
+      return true;
+    }
 
-      send({ type: 'session.commentary.append', delegation_id: null, content });
+    function checkRoutineIntakeClosing(decision, turnId) {
+      if (!decision.service_intake_active || decision.explicit_end_request || currentCustomerTurnId > turnId || customerTurnBuffer.trim()) return false;
+      if (maybeAnnounceServiceFee(decision, turnId, true)) return true;
+      if (!knownServiceZip && !zipWrapupAttempted) {
+        zipWrapupAttempted = true;
+        const lang = decision.crm?.preferred_language;
+        const question = lang === 'ru' ? 'И ещё уточните, пожалуйста, ZIP-код адреса, куда нужен выезд.'
+          : lang === 'es' ? 'Antes de terminar, ¿cuál es el código postal de la dirección del servicio?'
+          : 'Before we finish, what is the ZIP code for the service address?';
+        console.log(`Intake ZIP reminder: Job #${currentJobNumber || '?'}`);
+        send({ type: 'session.commentary.append', delegation_id: null, content: question });
+        return true;
+      }
+      return false;
     }
 
     async function saveCallbackEvent(eventType, details = {}) {
@@ -1477,6 +1546,8 @@ Call ending: ${twilioHangupRequested ? 'yes' : 'no'}
 Current CRM service fee: $${currentServiceFeeCents / 100}
 Latest requested time text: ${lastRequestedTimeText || '(none)'}
 Latest exact requested minutes: ${lastRequestedTimeMinutes}
+Known service ZIP (from this intake): ${knownServiceZip || '(missing)'}
+A default CRM fee is provisional; it does not mean the fee was disclosed or accepted. Routine updates to the current unconfirmed request do not require existing-Job lookup or transfer.
 No appointment time is confirmed by backend yet. Any caller-provided time is a preference/request only.
 No guaranteed appointment confirmation timeframe is configured.
 callback_offer_pending: ${callbackOfferPending ? 'true' : 'false'}
@@ -1592,6 +1663,10 @@ Resolve the backend request using only verified call state and known business ru
     }
 
     async function applySemanticDecision(decision, turnId, trigger) {
+      if (decision.current_request_update && decision.intent === 'existing_customer_issue' && decision.action === 'transfer_to_human') {
+        console.log('Routine current-request update: transfer suppressed');
+        decision.action = 'continue';
+      }
       console.log(`Intent decision [${trigger}]:`, JSON.stringify(decision));
       // CRM and fee errors must not prevent call-control actions.
       try {
@@ -1660,6 +1735,7 @@ Resolve the backend request using only verified call state and known business ru
       }
 
       if (decision.action === 'end_call') {
+        if (checkRoutineIntakeClosing(decision, turnId)) return;
         clearTwilioAudio();
         await speakAndEnd(
           decision.user_message || 'Thanks for calling. Have a good day.',
@@ -2124,6 +2200,7 @@ async function start() {
     await fastify.listen({ port: PORT, host: '0.0.0.0' });
     console.log(`AI Call Center listening on port ${PORT}`);
     console.log('Thumbtack endpoint: /thumbtack/webhook');
+    console.log('Intake policy v3.4: ZIP and proactive fee reminders enabled');
     console.log('Thumbtack parser version: 3.1');
     void logThumbtackCrmCoverage().catch((error) =>
       console.warn('Thumbtack CRM coverage unavailable:', error.code || error.name));
