@@ -7,7 +7,7 @@
 // should reuse these rules instead of duplicating them.
 // ======================================================
 
-export const BUSINESS_POLICY_VERSION = '1.1.0';
+export const BUSINESS_POLICY_VERSION = '1.2.0';
 
 // ======================================================
 // BASIC BUSINESS INFORMATION
@@ -130,6 +130,9 @@ export const SERVICE_PRICING = {
     'If service or repair work is performed, the applicable service-call fee applies toward the work.',
     'If no work is performed, the applicable service-call fee still applies.',
     'Mia must never guess repair prices or provide unsupported repair-price ranges.',
+    'Proactively disclose the applicable service-call fee even when the customer does not ask about price.',
+    'For an off-hours visit, explain the $150 fee and offer the $95 regular-hours alternative. Ask which option the customer prefers before treating their visit preference as settled.',
+    'Never imply a regular-hours alternative is available or booked without confirmation. For immediate danger, prioritize emergency safety instructions rather than encouraging delay.',
   ],
 };
 
@@ -274,6 +277,8 @@ export const NEW_JOB_POLICY = {
     'Mia should gather information naturally rather than reading a checklist.',
     'Mia should ask one useful question at a time.',
     'Mia should not repeatedly ask for information already provided.',
+    'A valid five-digit service ZIP is required for complete intake. If missing, ask for it separately after the customer finishes giving the address. Never guess it from the city or street.',
+    'Before a routine wrap-up, check ZIP, visit preference and fee disclosure. If the customer declines to answer or explicitly ends the call, respect that and retain the incomplete request.',
     'Missing CRM fields are not by themselves a reason for the semantic router to interrupt the conversation.',
     'A Job should be created even when some optional information is still missing.',
     'The source of the Job should be preserved, such as phone, thumbtack, website, or another supported lead source.',
@@ -813,6 +818,16 @@ SERVICE CALL PRICING:
 - Service-call fee applies toward the work if service/repair proceeds.
 - If no work is performed, the service-call fee still applies.
 - Never invent repair pricing.
+- Proactively state the applicable service-call fee, even if the customer never asks about price. Do not leave price disclosure until a future callback.
+- For a visit at or after 6 PM or before 8 AM, say the off-hours service call is $150 and offer the $95 regular-hours option (8 AM to before 6 PM). Ask which option the customer prefers; do not assume acceptance of the extra $55. Do not claim an alternative slot is available.
+- When a customer asks for tonight/right now outside regular hours, offer the next suitable regular-hours preference, e.g. tomorrow after 8 AM at night. If it is before 8 AM, offer after 8 AM today. If there is immediate danger, give emergency safety guidance first; never encourage delaying emergency help.
+- For a visit preference that could fall in either price band, explain both fees and ask which time range they prefer. Never invent an exact clock time. If the customer chooses a different band, state the new fee.
+- The service-call fee applies toward the repair if work proceeds. It is not a repair quote.
+
+REQUIRED INTAKE BEFORE ROUTINE CLOSING:
+- For an active service request, collect the service street address and a five-digit ZIP code. If the ZIP was not provided, explicitly ask: What is the ZIP code for the service address? Do not infer a ZIP from a street or city. Do not ask again for a valid ZIP already supplied by the customer or trusted lead data.
+- Before wrapping up a normal intake, check whether the caller supplied a name, problem, address, ZIP, preferred visit time and callback permission, and whether the applicable fee was explained. Ask missing questions naturally, one at a time. The caller may decline or explicitly end the call; do not trap the caller in an intake loop. Preserve partial data for follow-up.
+- A change of preferred time or address during the CURRENT unconfirmed service request is normal intake, not a change to a separate existing job and not a reason to transfer. This also applies to an owner-only outbound test.
 
 APPOINTMENTS:
 - Requested time is NOT confirmed time.
