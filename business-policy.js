@@ -7,7 +7,7 @@
 // should reuse these rules instead of duplicating them.
 // ======================================================
 
-export const BUSINESS_POLICY_VERSION = '1.2.0';
+export const BUSINESS_POLICY_VERSION = '1.3.0';
 
 // ======================================================
 // BASIC BUSINESS INFORMATION
@@ -155,6 +155,74 @@ export function getServiceFeeCents(requestedTimeMinutes) {
   return SERVICE_PRICING.offHours.feeCents;
 }
 
+// A visit window uses inclusive minute boundaries. 6 PM is off-hours.
+// Missing or mixed windows have no single fee. Never guess a clock time.
+export function businessLocalClock(now = new Date()) {
+  const parts = Object.fromEntries(new Intl.DateTimeFormat('en-CA', {
+    timeZone: BUSINESS.timezone, year: 'numeric', month: '2-digit', day: '2-digit',
+    hour: '2-digit', minute: '2-digit', hourCycle: 'h23',
+  }).formatToParts(now).map(({type, value}) => [type, value]));
+  return {date: `${parts.year}-${parts.month}-${parts.day}`, minutes: Number(parts.hour)*60+Number(parts.minute)};
+}
+
+function localDatePlus(date, days) {
+  const d = new Date(`${date}T12:00:00Z`);
+  d.setUTCDate(d.getUTCDate()+days);
+  return d.toISOString().slice(0,10);
+}
+
+const validMinute = n => Number.isInteger(n) && n >= 0 && n <= 1439;
+function validLocalDate(value) {
+  if (typeof value !== 'string' || !/^\d{4}-\d{2}-\d{2}$/.test(value)) return false;
+  const d = new Date(`${value}T12:00:00Z`);
+  return Number.isFinite(d.getTime()) && d.toISOString().slice(0,10) === value;
+}
+
+export function getWindowFeeCents(start, end) {
+  if (!validMinute(start) || !validMinute(end)) return null;
+  const fee = getServiceFeeCents(start);
+  const duration = (end - start + 1440) % 1440;
+  for (let i=1; i<=duration; i++) {
+    if (getServiceFeeCents((start+i)%1440) !== fee) return null;
+  }
+  return fee;
+}
+
+export function resolveVisitPreference(decision, now = new Date()) {
+  const text = typeof decision.requested_time_text === 'string' ? decision.requested_time_text.trim() : '';
+  const normalized = text.toLowerCase().replace(/[.!?]+$/, '').trim();
+  const clock = businessLocalClock(now);
+  let date = validLocalDate(decision.requested_date_local) ? decision.requested_date_local : null;
+  let minutes = validMinute(decision.requested_time_minutes) ? decision.requested_time_minutes : null;
+  let start = validMinute(decision.requested_window_start_minutes) ? decision.requested_window_start_minutes : null;
+  let end = validMinute(decision.requested_window_end_minutes) ? decision.requested_window_end_minutes : null;
+  if (/\btomorrow\b/.test(normalized)) date = localDatePlus(clock.date, 1);
+  else if (/\btoday\b|\btonight\b/.test(normalized)) date = clock.date;
+  if (/^(?:today\s+)?(?:right now|now|immediately)$/.test(normalized)) {
+    date = clock.date; minutes = clock.minutes; start = end = null;
+  } else if (/^(?:today|anytime today|today anytime)$/.test(normalized)) {
+    // Only times that have not passed are possible today.
+    date = clock.date; minutes = null; start = clock.minutes; end = 1439;
+  } else if (/^(?:tomorrow|anytime tomorrow|tomorrow anytime|anytime|no preference|whenever|as soon as possible)$/.test(normalized)) {
+    // ASAP is a preference, not necessarily a request for this exact minute.
+    minutes = start = end = null;
+  }
+  if (minutes !== null) { start = end = null; }
+  if (start === null || end === null) { start = end = null; }
+  // Do not promise or price an elapsed time as if it could still be booked.
+  if (date && (date < clock.date || (date === clock.date && minutes !== null && minutes < clock.minutes))) {
+    minutes = start = end = null;
+  } else if (date === clock.date && start !== null) {
+    if (end >= start && end < clock.minutes) start = end = null;
+    else if (start < clock.minutes && end >= start) start = clock.minutes;
+    else if (end < start && clock.minutes > start) start = clock.minutes;
+  }
+  const feeCents = minutes !== null ? getServiceFeeCents(minutes) : getWindowFeeCents(start,end);
+  const band = feeCents === SERVICE_PRICING.regular.feeCents ? 'regular'
+    : feeCents === SERVICE_PRICING.offHours.feeCents ? 'off_hours' : text ? 'ambiguous' : 'unknown';
+  return {text, date, minutes, start, end, feeCents, band};
+}
+
 // ======================================================
 // APPOINTMENT POLICY
 // ======================================================
@@ -176,7 +244,7 @@ export const APPOINTMENT_POLICY = {
     'Mia must never claim a time is available unless the backend has actually verified availability.',
     'Mia must never say booked, confirmed, scheduled, reserved, or guaranteed unless the backend explicitly confirms the appointment.',
     'Broad time windows such as tomorrow morning, tomorrow afternoon, after work, or later today should be stored as preferences without inventing an exact clock time.',
-    'If a broad time window crosses the 8:00 AM pricing boundary and the fee needs to be determined, Mia should ask whether the customer prefers before 8:00 AM or 8:00 AM or later.',
+    'If a window crosses either pricing boundary, explain both options once and ask which rate/time range they prefer; accept no preference without insisting on a time.',
     'If the customer asks what time the appointment is and no confirmed time exists, Mia should explain that the exact time has not yet been confirmed.',
     'If the customer asks how long appointment confirmation will take, Mia must not invent a timeframe.',
     'Until a real confirmation SLA exists, Mia should say that the customer will be contacted once the exact appointment time is confirmed.',
@@ -821,7 +889,7 @@ SERVICE CALL PRICING:
 - Proactively state the applicable service-call fee, even if the customer never asks about price. Do not leave price disclosure until a future callback.
 - For a visit at or after 6 PM or before 8 AM, say the off-hours service call is $150 and offer the $95 regular-hours option (8 AM to before 6 PM). Ask which option the customer prefers; do not assume acceptance of the extra $55. Do not claim an alternative slot is available.
 - When a customer asks for tonight/right now outside regular hours, offer the next suitable regular-hours preference, e.g. tomorrow after 8 AM at night. If it is before 8 AM, offer after 8 AM today. If there is immediate danger, give emergency safety guidance first; never encourage delaying emergency help.
-- For a visit preference that could fall in either price band, explain both fees and ask which time range they prefer. Never invent an exact clock time. If the customer chooses a different band, state the new fee.
+- For a visit preference that could fall in either price band, explain both fees once and ask which range they prefer once. If they remain flexible, record the preference and move on. Never invent an exact clock time. If the customer chooses a different band, state the new fee once.
 - The service-call fee applies toward the repair if work proceeds. It is not a repair quote.
 
 REQUIRED INTAKE BEFORE ROUTINE CLOSING:
@@ -835,7 +903,11 @@ APPOINTMENTS:
 - Never say booked, confirmed, scheduled, reserved, guaranteed, or available unless backend explicitly confirms it.
 - There is currently no live calendar availability and no guaranteed appointment-confirmation timeframe.
 - Broad windows such as "tomorrow morning" must not be converted into invented clock times.
-- If a broad window crosses the 8 AM pricing boundary and fee must be determined, clarify before assigning a fee.
+- A window entirely within one fee band has that fee, even without an exact clock time. A mixed or unspecified window has no selected fee until narrowed.
+- Use the supplied current New York date and time. Today means only remaining times today, not tomorrow; after 6 PM all remaining times today are off-hours. Never invent availability.
+- If the caller says anytime, no preference, or repeats a broad answer after one useful clarification, accept the flexible preference and move on. The fee is conditional on the eventual visit time.
+- Explain both rates once, then state only the changed applicable fee if the customer moves to another band. Do not repeat the rate on every acknowledgment. If the caller explicitly asks about price, answer.
+- Keep each ordinary answer to one or two short sentences. Do not repeat the entire intake summary unless asked; one brief confirmation is enough.
 
 RETURNING CUSTOMERS / EXISTING JOB CHANGES:
 - The intended future workflow is phone lookup plus verification using known Job details.
@@ -953,6 +1025,9 @@ export default {
   JOB_STATUS_POLICY,
   CONVERSATION_BEHAVIOR_POLICY,
   getServiceFeeCents,
+  getWindowFeeCents,
+  businessLocalClock,
+  resolveVisitPreference,
   isNormalOutboundAllowed,
   buildBusinessPolicyPrompt,
 };
