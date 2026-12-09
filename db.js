@@ -1,4 +1,5 @@
 import pg from 'pg';
+import { createHash } from 'node:crypto';
 
 const { Pool } = pg;
 
@@ -36,11 +37,125 @@ function normalizePhoneForStorage(value) {
   return null;
 }
 
+// The advisory lock serializes Thumbtack lead/message writes and recovery.
+// Ordinary telephone CRM operations do not need to take this lock.
+async function lockThumbtack(client) {
+  await client.query('SELECT pg_advisory_xact_lock(827491, 4021)');
+}
+
+async function migrateJobStatusConstraint(client) {
+  const allowed = "status IN ('new', 'waiting_for_customer', 'waiting_for_approval', 'scheduled', 'open', 'requested', 'waiting_approval', 'confirmed', 'reschedule_requested', 'technician_en_route', 'in_progress', 'completed', 'cancelled')";
+  const marker = 'ai-call-center:status-v2';
+  const { rows } = await client.query(`
+    SELECT c.contype, pg_get_expr(c.conbin, c.conrelid) AS expression,
+           c.conkey = ARRAY[a.attnum] AS status_only,
+           obj_description(c.oid, 'pg_constraint') AS marker
+    FROM pg_constraint c
+    JOIN pg_attribute a ON a.attrelid = c.conrelid AND a.attname = 'status'
+    WHERE c.conrelid = 'jobs'::regclass AND c.conname = 'jobs_status_check'
+  `);
+  const old = rows[0];
+  if (old?.marker === marker) return;
+  if (old && (old.contype !== 'c' || !old.status_only || !old.expression)) {
+    throw new Error('Unexpected jobs_status_check definition; manual review required.');
+  }
+  // The existing expression is retrieved from PostgreSQL, not from a webhook.
+  const expression = old ? `((${old.expression}) OR (${allowed}))` : `(${allowed})`;
+  if (old) await client.query('ALTER TABLE jobs DROP CONSTRAINT jobs_status_check');
+  await client.query(`ALTER TABLE jobs ADD CONSTRAINT jobs_status_check CHECK (${expression})`);
+  await client.query("COMMENT ON CONSTRAINT jobs_status_check ON jobs IS 'ai-call-center:status-v2'");
+  console.log('Database migration: jobs_status_check expanded');
+}
+
+// Store a durable raw receipt before a Job transaction can fail. The receipt
+// key is a content hash; the webhook route can additionally store its event ID.
+async function preserveThumbtackReceipt(kind, negotiationId, messageId, rawPayload) {
+  const payload = rawPayload ?? {};
+  const hash = createHash('sha256').update(JSON.stringify(payload)).digest('hex');
+  await saveThumbtackWebhookEvent({
+    eventKey: `receipt:${kind}:${negotiationId}:${messageId || ''}:${hash}`,
+    eventType: kind === 'lead' ? 'NegotiationEvent' : 'MessageEvent',
+    negotiationId, messageId, rawPayload: payload,
+  });
+}
+
+async function ensureThumbtackPlaceholder(client, negotiationId) {
+  const found = await client.query(
+    'SELECT * FROM jobs WHERE thumbtack_negotiation_id = $1 FOR UPDATE', [negotiationId]
+  );
+  if (found.rows[0]) return { job: found.rows[0], created: false };
+  // A legacy schema requires customer_id NOT NULL. Never attach an unknown
+  // caller to a real customer just because a message contains a name.
+  const customer = (await client.query('INSERT INTO customers DEFAULT VALUES RETURNING *')).rows[0];
+  const job = (await client.query(`
+    INSERT INTO jobs (customer_id, source, status, service_fee_cents,
+                      thumbtack_negotiation_id, thumbtack_placeholder)
+    VALUES ($1, 'thumbtack', 'requested', 9500, $2, TRUE) RETURNING *
+  `, [customer.id, negotiationId])).rows[0];
+  await client.query(`
+    INSERT INTO job_events (job_number, event_type, details)
+    VALUES ($1, 'thumbtack_placeholder_created', $2::jsonb)
+  `, [job.job_number, JSON.stringify({ negotiationId, reason: 'lead_details_missing' })]);
+  return { job, created: true };
+}
+
+async function linkThumbtackMessages(client, jobNumber, negotiationId) {
+  const linked = await client.query(`
+    UPDATE thumbtack_messages SET job_number = $1
+    WHERE negotiation_id = $2 AND job_number IS NULL
+  `, [jobNumber, negotiationId]);
+  // Replay-safe even when a webhook is delivered repeatedly. Existing events
+  // are not deleted, and their data is not rewritten.
+  await client.query(`
+    INSERT INTO job_events (job_number, event_type, details)
+    SELECT m.job_number, 'thumbtack_message_received',
+           jsonb_build_object('messageId', m.message_id, 'negotiationId', m.negotiation_id,
+                              'sender', m.sender, 'text', m.text, 'sentAt', m.sent_at)
+    FROM thumbtack_messages m
+    WHERE m.negotiation_id = $2 AND m.job_number = $1
+      AND NOT EXISTS (SELECT 1 FROM job_events e WHERE e.job_number = m.job_number
+                      AND e.event_type = 'thumbtack_message_received'
+                      AND e.details->>'messageId' = m.message_id)
+  `, [jobNumber, negotiationId]);
+  return linked.rowCount;
+}
+
+async function recoverThumbtackLinks(client) {
+  // Reconstruct only a placeholder when no verified lead details remain.
+  // Existing job_number associations and customer records are preserved.
+  const { rows } = await client.query(`
+    SELECT DISTINCT negotiation_id FROM (
+      SELECT negotiation_id FROM thumbtack_messages WHERE job_number IS NULL
+      UNION ALL
+      SELECT negotiation_id FROM thumbtack_leads WHERE job_number IS NULL
+      UNION ALL
+      SELECT e.negotiation_id FROM thumbtack_webhook_events e
+      WHERE e.event_type ILIKE 'Negotiation%' AND e.negotiation_id IS NOT NULL
+        AND NOT EXISTS (SELECT 1 FROM jobs j WHERE j.thumbtack_negotiation_id = e.negotiation_id)
+    ) pending WHERE negotiation_id IS NOT NULL AND negotiation_id <> ''
+    ORDER BY negotiation_id
+  `);
+  let created = 0;
+  let linked = 0;
+  for (const { negotiation_id: id } of rows) {
+    const entry = await ensureThumbtackPlaceholder(client, id);
+    if (entry.created) created++;
+    linked += await linkThumbtackMessages(client, entry.job.job_number, id);
+    await client.query(`
+      UPDATE thumbtack_leads SET job_number = $1,
+        customer_id = COALESCE(customer_id, $2), updated_at = NOW()
+      WHERE negotiation_id = $3 AND job_number IS NULL
+    `, [entry.job.job_number, entry.job.customer_id, id]);
+  }
+  return { created, linked };
+}
+
 export async function initDatabase() {
   const client = await pool.connect();
 
   try {
     await client.query('BEGIN');
+    await lockThumbtack(client);
 
     await client.query(`
       CREATE TABLE IF NOT EXISTS customers (
@@ -67,7 +182,7 @@ export async function initDatabase() {
     await client.query(`
       ALTER TABLE customers
         ALTER COLUMN phone_e164 DROP NOT NULL
-    `).catch(() => {});
+    `);
 
     await client.query(`
       CREATE UNIQUE INDEX IF NOT EXISTS customers_thumbtack_customer_id_uidx
@@ -112,6 +227,7 @@ export async function initDatabase() {
       ['callback_at_caller_number', 'BOOLEAN'],
       ['callback_phone', 'TEXT'],
       ['thumbtack_negotiation_id', 'TEXT'],
+      ['thumbtack_placeholder', 'BOOLEAN NOT NULL DEFAULT FALSE'],
     ];
 
     for (const [column, type] of jobColumns) {
@@ -119,6 +235,10 @@ export async function initDatabase() {
         `ALTER TABLE jobs ADD COLUMN IF NOT EXISTS ${column} ${type}`
       );
     }
+
+    // Expand the legacy status CHECK without losing its previously allowed values.
+    // The old and new expressions are combined, and the migration is atomic.
+    await migrateJobStatusConstraint(client);
 
     await client.query(`
       CREATE UNIQUE INDEX IF NOT EXISTS jobs_twilio_call_sid_uidx
@@ -286,8 +406,11 @@ export async function initDatabase() {
       ON thumbtack_messages (negotiation_id, sent_at, created_at)
     `);
 
+    const recovered = await recoverThumbtackLinks(client);
+
     await client.query('COMMIT');
     console.log('Database initialized');
+    console.log(`Thumbtack recovery: ${recovered.created} placeholder Jobs, ${recovered.linked} messages linked`);
   } catch (error) {
     await client.query('ROLLBACK');
     throw error;
@@ -602,82 +725,56 @@ export async function finalizeReadableTranscript(jobNumber) {
 }
 
 async function findOrCreateThumbtackCustomer(client, {
-  thumbtackCustomerId,
-  phoneE164,
-  name,
-  serviceAddress,
-  serviceZip,
+  thumbtackCustomerId, phoneE164, name, serviceAddress, serviceZip,
+  existingCustomerId = null, placeholder = false,
 }) {
-  const normalizedPhone = normalizePhoneForStorage(phoneE164);
   const externalId = cleanText(thumbtackCustomerId);
-
-  let existing = null;
-
-  if (externalId) {
-    const result = await client.query(
-      `SELECT * FROM customers WHERE thumbtack_customer_id = $1 LIMIT 1`,
-      [externalId]
-    );
-    existing = result.rows[0] || null;
+  const normalizedPhone = normalizePhoneForStorage(phoneE164);
+  let phone = normalizedPhone;
+  const byId = externalId ? (await client.query(
+    'SELECT * FROM customers WHERE thumbtack_customer_id = $1 FOR UPDATE', [externalId]
+  )).rows[0] : null;
+  const byPhone = phone ? (await client.query(
+    'SELECT * FROM customers WHERE phone_e164 = $1 FOR UPDATE', [phone]
+  )).rows[0] : null;
+  const prior = existingCustomerId ? (await client.query(
+    'SELECT * FROM customers WHERE id = $1 FOR UPDATE', [existingCustomerId]
+  )).rows[0] : null;
+  let existing = byId || null;
+  if (!existing && byPhone && (!externalId || !byPhone.thumbtack_customer_id || byPhone.thumbtack_customer_id === externalId)) {
+    existing = byPhone;
   }
-
-  if (!existing && normalizedPhone) {
-    const result = await client.query(
-      `SELECT * FROM customers WHERE phone_e164 = $1 LIMIT 1`,
-      [normalizedPhone]
-    );
-    existing = result.rows[0] || null;
+  if (!existing && prior && (!externalId || !prior.thumbtack_customer_id || prior.thumbtack_customer_id === externalId)
+      && (!phone || !prior.phone_e164 || prior.phone_e164 === phone)) {
+    existing = prior;
   }
-
+  // A reused phone with a different external identity is not evidence of
+  // identity. Preserve the raw phone on the lead, but do not merge customers.
+  if (byPhone && (!existing || byPhone.id !== existing.id)) phone = null;
+  if (prior && !placeholder && existing && prior.id !== existing.id) {
+    // Do not silently reassign a real existing Job to a different customer.
+    console.warn('Thumbtack customer identity conflict: existing Job customer preserved');
+    return prior;
+  }
   if (existing) {
-    const result = await client.query(
-      `
-        UPDATE customers
-        SET
-          thumbtack_customer_id = COALESCE(thumbtack_customer_id, $2),
-          phone_e164 = COALESCE(phone_e164, $3),
-          name = COALESCE($4, name),
-          default_address = COALESCE($5, default_address),
-          default_zip = COALESCE($6, default_zip),
-          updated_at = NOW()
-        WHERE id = $1
-        RETURNING *
-      `,
-      [
-        existing.id,
-        externalId,
-        normalizedPhone,
-        cleanText(name),
-        cleanText(serviceAddress),
-        cleanText(serviceZip),
-      ]
-    );
-
-    return result.rows[0];
+    return (await client.query(`
+      UPDATE customers SET
+        thumbtack_customer_id = COALESCE(thumbtack_customer_id, $2),
+        phone_e164 = COALESCE(phone_e164, $3),
+        name = COALESCE(name, $4),
+        default_address = COALESCE(default_address, $5),
+        default_zip = COALESCE(default_zip, $6), updated_at = NOW()
+      WHERE id = $1 RETURNING *
+    `, [existing.id, externalId, phone, cleanText(name), cleanText(serviceAddress), cleanText(serviceZip)])).rows[0];
   }
-
-  const inserted = await client.query(
-    `
-      INSERT INTO customers (
-        phone_e164,
-        name,
-        default_address,
-        default_zip,
-        thumbtack_customer_id
-      )
-      VALUES ($1, $2, $3, $4, $5)
-      RETURNING *
-    `,
-    [
-      normalizedPhone,
-      cleanText(name),
-      cleanText(serviceAddress),
-      cleanText(serviceZip),
-      externalId,
-    ]
-  );
-
-  return inserted.rows[0];
+  if (prior && !placeholder) {
+    console.warn('Thumbtack customer identity conflict: existing Job customer preserved');
+    return prior;
+  }
+  return (await client.query(`
+    INSERT INTO customers (phone_e164, name, default_address, default_zip, thumbtack_customer_id)
+    VALUES ($1, $2, $3, $4, $5) RETURNING *
+  `, [phone, cleanText(name), cleanText(serviceAddress), cleanText(serviceZip), externalId])).rows[0];
 }
 
 export async function upsertThumbtackLead({
@@ -701,23 +798,24 @@ export async function upsertThumbtackLead({
     throw new Error('Thumbtack lead is missing negotiationID.');
   }
 
+  negotiationId = cleanText(negotiationId);
+  await preserveThumbtackReceipt('lead', negotiationId, null, rawPayload);
   const client = await pool.connect();
 
   try {
     await client.query('BEGIN');
 
-    const customer = await findOrCreateThumbtackCustomer(client, {
-      thumbtackCustomerId,
-      phoneE164,
-      name: customerDisplayName,
-      serviceAddress,
-      serviceZip: zipCode,
-    });
-
+    await lockThumbtack(client);
     const existingJob = await client.query(
-      `SELECT * FROM jobs WHERE thumbtack_negotiation_id = $1 LIMIT 1`,
-      [negotiationId]
+      `SELECT * FROM jobs WHERE thumbtack_negotiation_id = $1 FOR UPDATE`, [negotiationId]
     );
+    const previous = existingJob.rows[0];
+    const customer = await findOrCreateThumbtackCustomer(client, {
+      thumbtackCustomerId, phoneE164, name: customerDisplayName,
+      serviceAddress, serviceZip: zipCode,
+      existingCustomerId: previous?.customer_id,
+      placeholder: previous?.thumbtack_placeholder === true,
+    });
 
     let job;
 
@@ -726,13 +824,14 @@ export async function upsertThumbtackLead({
         `
           UPDATE jobs
           SET
-            customer_id = COALESCE(customer_id, $2),
+            customer_id = CASE WHEN thumbtack_placeholder THEN $2 ELSE COALESCE(customer_id, $2) END,
+            thumbtack_placeholder = FALSE,
             source = 'thumbtack',
-            category = COALESCE($3, category),
-            problem_summary = COALESCE($4, problem_summary),
-            service_address = COALESCE($5, service_address),
-            service_zip = COALESCE($6, service_zip),
-            requested_time_text = COALESCE($7, requested_time_text),
+            category = COALESCE(category, $3),
+            problem_summary = COALESCE(problem_summary, $4),
+            service_address = COALESCE(service_address, $5),
+            service_zip = COALESCE(service_zip, $6),
+            requested_time_text = COALESCE(requested_time_text, $7),
             updated_at = NOW()
           WHERE thumbtack_negotiation_id = $1
           RETURNING *
@@ -763,7 +862,7 @@ export async function upsertThumbtackLead({
             service_fee_cents,
             thumbtack_negotiation_id
           )
-          VALUES ($1, 'thumbtack', $2, $3, 'open', $4, $5, $6, 9500, $7)
+          VALUES ($1, 'thumbtack', $2, $3, 'requested', $4, $5, $6, 9500, $7)
           RETURNING *
         `,
         [
@@ -777,7 +876,9 @@ export async function upsertThumbtackLead({
         ]
       );
       job = inserted.rows[0];
+    }
 
+    if (!previous || previous.thumbtack_placeholder) {
       await client.query(
         `
           INSERT INTO job_events (job_number, event_type, details)
@@ -855,6 +956,7 @@ export async function upsertThumbtackLead({
       ]
     );
 
+    await linkThumbtackMessages(client, job.job_number, negotiationId);
     await client.query('COMMIT');
 
     return {
@@ -871,75 +973,50 @@ export async function upsertThumbtackLead({
 }
 
 export async function saveThumbtackMessage({
-  messageId,
-  negotiationId,
-  sender = null,
-  text = null,
-  sentAt = null,
-  rawPayload,
+  messageId, negotiationId, sender = null, text = null, sentAt = null, rawPayload,
 }) {
-  if (!cleanText(messageId)) {
-    throw new Error('Thumbtack message is missing messageID.');
-  }
-
-  if (!cleanText(negotiationId)) {
-    throw new Error('Thumbtack message is missing negotiationID.');
-  }
-
-  const jobResult = await pool.query(
-    `SELECT job_number FROM jobs WHERE thumbtack_negotiation_id = $1 LIMIT 1`,
-    [negotiationId]
-  );
-
-  const jobNumber = jobResult.rows[0]?.job_number || null;
-
-  const result = await pool.query(
-    `
-      INSERT INTO thumbtack_messages (
-        message_id,
-        negotiation_id,
-        job_number,
-        sender,
-        text,
-        sent_at,
-        raw_payload
-      )
+  messageId = cleanText(messageId);
+  negotiationId = cleanText(negotiationId);
+  if (!messageId) throw new Error('Thumbtack message is missing messageID.');
+  if (!negotiationId) throw new Error('Thumbtack message is missing negotiationID.');
+  await preserveThumbtackReceipt('message', negotiationId, messageId, rawPayload);
+  const client = await pool.connect();
+  try {
+    await client.query('BEGIN');
+    await lockThumbtack(client);
+    const prior = (await client.query(
+      'SELECT negotiation_id, job_number FROM thumbtack_messages WHERE message_id = $1 FOR UPDATE',
+      [messageId]
+    )).rows[0];
+    if (prior && prior.negotiation_id !== negotiationId) {
+      throw new Error('Thumbtack message negotiation mismatch; receipt preserved for review.');
+    }
+    const { job } = await ensureThumbtackPlaceholder(client, negotiationId);
+    if (prior?.job_number && String(prior.job_number) !== String(job.job_number)) {
+      throw new Error('Thumbtack message job mismatch; receipt preserved for review.');
+    }
+    const validSentAt = sentAt && Number.isFinite(Date.parse(sentAt)) ? sentAt : null;
+    const result = await client.query(`
+      INSERT INTO thumbtack_messages (message_id, negotiation_id, job_number, sender, text, sent_at, raw_payload)
       VALUES ($1, $2, $3, $4, $5, $6, $7::jsonb)
-      ON CONFLICT (message_id)
-      DO UPDATE SET
-        negotiation_id = EXCLUDED.negotiation_id,
-        job_number = COALESCE(EXCLUDED.job_number, thumbtack_messages.job_number),
+      ON CONFLICT (message_id) DO UPDATE SET
+        job_number = COALESCE(thumbtack_messages.job_number, EXCLUDED.job_number),
         sender = COALESCE(EXCLUDED.sender, thumbtack_messages.sender),
         text = COALESCE(EXCLUDED.text, thumbtack_messages.text),
         sent_at = COALESCE(EXCLUDED.sent_at, thumbtack_messages.sent_at),
         raw_payload = EXCLUDED.raw_payload
       RETURNING *
-    `,
-    [
-      messageId,
-      negotiationId,
-      jobNumber,
-      cleanText(sender),
-      cleanText(text),
-      sentAt || null,
-      JSON.stringify(rawPayload || {}),
-    ]
-  );
-
-  if (jobNumber) {
-    await recordJobEvent(jobNumber, 'thumbtack_message_received', {
-      messageId,
-      negotiationId,
-      sender: cleanText(sender),
-      text: cleanText(text),
-      sentAt: sentAt || null,
-    });
+    `, [messageId, negotiationId, job.job_number, cleanText(sender), cleanText(text),
+        validSentAt, JSON.stringify(rawPayload || {})]);
+    await linkThumbtackMessages(client, job.job_number, negotiationId);
+    await client.query('COMMIT');
+    return { message: result.rows[0], jobNumber: job.job_number };
+  } catch (error) {
+    await client.query('ROLLBACK');
+    throw error;
+  } finally {
+    client.release();
   }
-
-  return {
-    message: result.rows[0],
-    jobNumber,
-  };
 }
 
 export async function saveThumbtackWebhookEvent({
