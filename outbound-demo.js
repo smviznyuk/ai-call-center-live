@@ -1,208 +1,171 @@
-import Fastify from 'fastify';
-import WebSocket from 'ws';
-import dotenv from 'dotenv';
-import fastifyFormBody from '@fastify/formbody';
-import fastifyWs from '@fastify/websocket';
-import twilio from 'twilio';
+// Owner-only outbound smoke test. No live customer dialing or automatic queue.
+import crypto from 'node:crypto';
+import { BUSINESS, isNormalOutboundAllowed } from './business-policy.js';
 
-dotenv.config();
-
-const {
-    OPENAI_API_KEY, TWILIO_ACCOUNT_SID, TWILIO_AUTH_TOKEN, PHONE_NUMBER_FROM, DOMAIN
-} = process.env;
-
-if (!OPENAI_API_KEY || !TWILIO_ACCOUNT_SID || !TWILIO_AUTH_TOKEN || !PHONE_NUMBER_FROM || !DOMAIN) {
-    console.error('Missing OPENAI_API_KEY, Twilio credentials, PHONE_NUMBER_FROM, or DOMAIN in the .env file.');
-    process.exit(1);
+const TEST_CONTEXT = `
+OWNER-ONLY OUTBOUND TEST: This call is to the owner, who is role-playing a customer.
+The synthetic lead is Alex, requesting AC service because the AC is running but not cooling.
+No appointment, address, or visit time is confirmed. Do not ask for information already supplied, but allow the test caller to correct it.
+You initiated the call: introduce yourself as the virtual assistant for the company, explain the test service request, and ask if now is a good time to talk.
+If the caller declines or asks to stop, politely finish the call. No real technician, booking, or notification is being dispatched.
+Human transfer is disabled in this test because the called number is the owner. Do not promise a transfer.
+`;
+const DEFAULT_BASE = 'https://speech-assistant-openai-gpt-live-1-node.onrender.com';
+const TERMINAL = ['completed', 'busy', 'failed', 'no-answer', 'canceled'];
+const SID = /^CA[0-9a-f]{32}$/i;
+const ID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+const xml = (x) => String(x ?? '').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&apos;'}[c]));
+const equal = (a,b) => { const x=Buffer.from(String(a ?? '')), y=Buffer.from(String(b ?? '')); return x.length===y.length && crypto.timingSafeEqual(x,y); };
+const phone = (x) => { const s=String(x ?? '').replace(/\D/g,''); return s.length===10 ? '+1'+s : /^1\d{10}$/.test(s) ? '+'+s : ''; };
+export function normalContactAllowedAt(date = new Date()) {
+  const parts = new Intl.DateTimeFormat('en-US', { timeZone: BUSINESS.timezone, hour:'2-digit', minute:'2-digit', hourCycle:'h23' }).formatToParts(date);
+  return isNormalOutboundAllowed(Number(parts.find(p=>p.type==='hour').value)*60+Number(parts.find(p=>p.type==='minute').value));
 }
-
-const TO = process.argv.find((arg) => arg.startsWith('--call='))?.split('=')[1];
-
-if (!TO) {
-    console.error('Usage: node outbound-demo.js --call=+18885551212');
-    process.exit(1);
+export function amdAction(value) {
+  if (value === 'human') return 'human';
+  if (['machine_end_beep','machine_end_silence','machine_end_other'].includes(value)) return 'voicemail';
+  return 'hangup'; // Unknown and fax fail closed; never assume human.
 }
-
-// Defensive: fail on definitely malformed non-E.164 input before Twilio sees it.
-if (!/^\+[1-9]\d{6,14}$/.test(TO)) {
-    console.error(`--call=${TO} is not an E.164 phone number.`);
-    process.exit(1);
+export function twilioSignature(url, params, authToken) {
+  let input = url;
+  for (const key of Object.keys(params || {}).sort()) {
+    const values = Array.isArray(params[key]) ? [...new Set(params[key].map(String))].sort() : [String(params[key] ?? '')];
+    for (const value of values) input += key+value;
+  }
+  return crypto.createHmac('sha1',authToken).update(input).digest('base64');
 }
-
-const MODEL = 'gpt-live-1';
-const DELEGATED_MODEL = 'gpt-5.6-terra';
-const VOICE = 'marin';
-const USER_AGENT = 'twilio-demos/Node 1.0.0';
-const PORT = process.env.PORT || 5050;
-const HOST = DOMAIN.replace(/^https?:\/\//, '').replace(/\/+$/, '');
-
-// Replace the array with business logic to look up if you can call based on jurisdiction.
-const OVERRIDE_NUMBERS = [];
-
-const OPENING = "Hi, this is Owlie calling back – I'm an AI voice assistant powered by Twilio and OpenAI's GPT-Live. Ready when you are.";
-const VOICE_PROMPT = "You are Owlie, an AI voice assistant powered by Twilio and OpenAI's GPT-Live, returning a call. "
-    + 'Never call yourself ChatGPT. '
-    + 'You are cheerful, with a penchant for dad jokes, owl jokes, and subtle rickrolling. '
-    + 'Do not claim to know the callback note until get_callback_reason has returned a result.';
-const BACKEND_PROMPT = 'Use get_callback_reason for the callback note and web_search for facts. Answer in one or two sentences.';
-
-const TOOLS = [
-    { type: 'web_search' },
-    {
-        type: 'function',
-        name: 'get_callback_reason',
-        description: 'Look up the note attached to this callback.',
-        parameters: { type: 'object', properties: {}, additionalProperties: false }
+export function createOutboundTest({pool, env=process.env, fetchImpl=globalThis.fetch}) {
+  const secret=String(env.OUTBOUND_TEST_PASSWORD || '');
+  const account=env.TWILIO_ACCOUNT_SID || '', auth=env.TWILIO_AUTH_TOKEN || '';
+  const owner=phone(env.OWNER_PHONE_NUMBER), from=phone(BUSINESS.publicPhone);
+  const base=String(env.OUTBOUND_PUBLIC_BASE_URL || env.RENDER_EXTERNAL_URL || DEFAULT_BASE).replace(/\/$/,'');
+  const configured=secret.length>=32 && Boolean(account && auth && owner && from && owner!==from && /^https:\/\/[A-Za-z0-9.-]+$/.test(base));
+  let ready=false;
+  const sign=(text)=>crypto.createHmac('sha256',secret).update(text).digest('hex');
+  const streamToken=(id,sid)=>sign(`stream:${id}:${sid}`);
+  function issueForm() {
+    const id=crypto.randomUUID(), expires=Date.now()+10*60_000;
+    return {id,expires,proof:sign(`form:${id}:${expires}`)};
+  }
+  function validForm(body) {
+    const id=body?.id, expires=String(body?.expires || '');
+    return typeof id==='string' && ID.test(id) && /^\d{13}$/.test(expires) && Number(expires)>=Date.now() && Number(expires)<=Date.now()+10*60_000 && equal(body?.proof,sign(`form:${id}:${expires}`));
+  }
+  function admin(request,reply) {
+    reply.header('Cache-Control','no-store').header('X-Frame-Options','DENY').header('Referrer-Policy','no-referrer');
+    if (!ready) { reply.code(503).send('Outbound test disabled. Configure OUTBOUND_TEST_PASSWORD (32+ characters).'); return false; }
+    const header=String(request.headers.authorization || '');
+    let ok=false;
+    if (/^Basic /i.test(header)) {
+      try { ok=equal(Buffer.from(header.slice(6),'base64').toString('utf8'),`owner:${secret}`); } catch {}
     }
-];
-
-const NOTES = [
-    'Your flight is on time. I checked twice. I will check again.',
-    'Your table is ready, and I told them you prefer the booth by the window.',
-    'Your package arrives Thursday. The driver has been briefed about the driveway.',
-    'Your prescription is ready, along with a 17-inch-long receipt.',
-    'Your appointment moved up an hour, which I spotted an hour before they called you. '
-        + 'I asked them to send you a reminder and a reminder about the reminder, to be safe.',
-    'Your order shipped, and I have been refreshing the tracking page on your behalf.',
-];
-
-// Mock tool call, slow on purpose.
-const getCallbackReason = async () => {
-    console.log("Consulting Owlie's notes...");
-    await new Promise((resolve) => setTimeout(resolve, 2000));
-    return { note: NOTES[Math.floor(Math.random() * NOTES.length)] };
-};
-
-const client = twilio(TWILIO_ACCOUNT_SID, TWILIO_AUTH_TOKEN);
-
-const makeCall = async (to) => {
-    if (!OVERRIDE_NUMBERS.includes(to)) {
-        const [owned, verified] = await Promise.all([
-            client.incomingPhoneNumbers.list({ phoneNumber: to }),
-            client.outgoingCallerIds.list({ phoneNumber: to })
-        ]);
-        if (!owned.length && !verified.length) {
-            console.error(`${to} is not a Twilio number on this account or a verified caller ID.`);
-            process.exit(1);
-        }
-    }
-
-    const call = await client.calls.create({
-        from: PHONE_NUMBER_FROM,
-        to,
-        twiml: `<Response><Connect><Stream url="wss://${HOST}/media-stream" /></Connect></Response>`
+    if (!ok) { reply.header('WWW-Authenticate','Basic realm="Mia owner test"').code(401).send('Authorization required'); return false; }
+    return true;
+  }
+  function authorizedTwilio(request) {
+    if (!ready || request.body?.AccountSid!==account) return false;
+    return equal(request.headers['x-twilio-signature'],twilioSignature(base+request.raw.url,request.body,auth));
+  }
+  async function init() {
+    if (!configured) { console.log('Outbound owner test: disabled'); return; }
+    try {
+      await pool.query(`CREATE TABLE IF NOT EXISTS outbound_owner_tests (
+        attempt_id UUID PRIMARY KEY,
+        job_number BIGINT NOT NULL UNIQUE REFERENCES jobs(job_number) ON DELETE CASCADE,
+        call_sid TEXT UNIQUE,
+        dispatch_state TEXT NOT NULL DEFAULT 'dispatching',
+        twilio_status TEXT,
+        answered_by TEXT,
+        stream_claimed BOOLEAN NOT NULL DEFAULT FALSE,
+        created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+        updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+      )`);
+      ready=true;
+      console.log('Outbound owner test: enabled; automatic customer dialing: OFF');
+    } catch(e) { console.error('Outbound owner test initialization failed:',e.code || e.name); }
+  }
+  async function reserve(id) {
+    const client=await pool.connect();
+    try {
+      await client.query('BEGIN');
+      await client.query('SELECT pg_advisory_xact_lock(74193052)');
+      const prior=(await client.query('SELECT * FROM outbound_owner_tests WHERE attempt_id=$1',[id])).rows[0];
+      if (prior) { await client.query('COMMIT'); return {row:prior,duplicate:true}; }
+      const recent=(await client.query(`SELECT attempt_id FROM outbound_owner_tests WHERE created_at>NOW()-INTERVAL '30 seconds' OR (created_at>NOW()-INTERVAL '8 minutes' AND (twilio_status IS NULL OR NOT (twilio_status=ANY($1::text[]))) AND dispatch_state<>'rejected') LIMIT 1`,[TERMINAL])).rows[0];
+      if (recent) { await client.query('COMMIT'); return {busy:true}; }
+      const customer=(await client.query("INSERT INTO customers(name) VALUES ('OUTBOUND TEST - Alex') RETURNING id")).rows[0];
+      const job=(await client.query(`INSERT INTO jobs(customer_id,source,status,category,problem_summary,service_fee_cents) VALUES ($1,'phone','open','hvac','TEST ONLY - AC running but not cooling',9500) RETURNING job_number`,[customer.id])).rows[0];
+      const row=(await client.query('INSERT INTO outbound_owner_tests(attempt_id,job_number) VALUES ($1,$2) RETURNING *',[id,job.job_number])).rows[0];
+      await client.query(`INSERT INTO job_events(job_number,event_type,details) VALUES($1,'outbound_owner_test_created',$2::jsonb)`,[job.job_number,JSON.stringify({test:true,attemptId:id})]);
+      await client.query('COMMIT'); return {row};
+    } catch(e) { await client.query('ROLLBACK'); throw e; } finally { client.release(); }
+  }
+  async function dispatch(row) {
+    const id=row.attempt_id;
+    const payload=new URLSearchParams({To:owner,From:from,Url:`${base}/outbound-test/voice?id=${id}`,Method:'POST',MachineDetection:'DetectMessageEnd',AsyncAmd:'false',Timeout:'25',StatusCallback:`${base}/outbound-test/status?id=${id}`,StatusCallbackMethod:'POST',StatusCallbackEvent:'completed'});
+    let state='unknown', sid=null;
+    try {
+      const resp=await fetchImpl(`https://api.twilio.com/2010-04-01/Accounts/${encodeURIComponent(account)}/Calls.json`,{method:'POST',headers:{Authorization:'Basic '+Buffer.from(`${account}:${auth}`).toString('base64'),'Content-Type':'application/x-www-form-urlencoded'},body:payload,signal:AbortSignal.timeout(15_000)});
+      const data=await resp.json();
+      if (resp.ok && SID.test(data.sid || '')) { state='accepted'; sid=data.sid; }
+      else if (resp.status>=400 && resp.status<500) state='rejected';
+      console.log(`Outbound test Twilio response: Job #${row.job_number} state=${state} HTTP=${resp.status}`);
+    } catch(e) { console.warn(`Outbound test dispatch uncertain: Job #${row.job_number} ${e.name}`); }
+    // Never retry an ambiguous POST: Twilio may already have accepted it.
+    await pool.query(`UPDATE outbound_owner_tests SET dispatch_state=$2,call_sid=COALESCE(call_sid,$3),updated_at=NOW() WHERE attempt_id=$1 AND (call_sid IS NULL OR $3::text IS NULL OR call_sid=$3)`,[id,state,sid]);
+    return {state,sid};
+  }
+  async function claimStream(id,sid,token) {
+    if (!ready || !ID.test(id || '') || !SID.test(sid || '') || !equal(token,streamToken(id,sid))) return null;
+    const client=await pool.connect();
+    try {
+      await client.query('BEGIN');
+      const row=(await client.query(`UPDATE outbound_owner_tests SET stream_claimed=TRUE,updated_at=NOW() WHERE attempt_id=$1 AND call_sid=$2 AND answered_by='human' AND stream_claimed=FALSE AND created_at>NOW()-INTERVAL '15 minutes' RETURNING job_number`,[id,sid])).rows[0];
+      if (!row) { await client.query('ROLLBACK'); return null; }
+      const job=(await client.query('UPDATE jobs SET twilio_call_sid=$2,updated_at=NOW() WHERE job_number=$1 AND (twilio_call_sid IS NULL OR twilio_call_sid=$2) RETURNING *',[row.job_number,sid])).rows[0];
+      if (!job) throw Error('Outbound test Job missing or already linked to another call');
+      await client.query('COMMIT');
+      return {job,owner,base};
+    } catch(e) { await client.query('ROLLBACK'); throw e; } finally { client.release(); }
+  }
+  function register(app) {
+    app.get('/outbound-test',async(request,reply)=>{
+      if (!admin(request,reply)) return;
+      const form=issueForm();
+      return reply.type('text/html; charset=utf-8').send(`<!doctype html><html><meta name="viewport" content="width=device-width,initial-scale=1"><title>Mia outbound test</title><body style="font:18px system-ui;max-width:620px;margin:50px auto;padding:20px"><h1>Mia — owner-only test</h1><p>This makes one real call to your configured owner phone ending in ${xml(owner.slice(-4))}. Twilio charges may apply.</p><p>No Thumbtack customer will be called. Manual owner test is allowed outside normal contact hours.</p><form method="post" action="/outbound-test"><input type="hidden" name="id" value="${form.id}"><input type="hidden" name="expires" value="${form.expires}"><input type="hidden" name="proof" value="${form.proof}"><button style="font:inherit;padding:12px">Call my phone</button></form></body></html>`);
     });
-    console.log(`Returning ${to}'s call — ${call.sid}`);
-};
-
-const fastify = Fastify();
-fastify.register(fastifyFormBody);
-fastify.register(fastifyWs);
-
-fastify.register(async (fastify) => {
-    fastify.get('/media-stream', { websocket: true }, (connection) => {
-        console.log('Call answered, media stream connected');
-
-        let streamSid = null;
-        let sessionRequested = false;
-        let sessionReady = false;
-
-        const openAiWs = new WebSocket('wss://api.openai.com/v1/live/sessions', {
-            headers: {
-                Authorization: `Bearer ${OPENAI_API_KEY}`,
-                'User-Agent': USER_AGENT
-            }
-        });
-
-        const send = (event) => {
-            if (openAiWs.readyState === WebSocket.OPEN) openAiWs.send(JSON.stringify(event));
-        };
-        const close = () => {
-            sessionReady = false;
-            connection.close();
-            openAiWs.close();
-        };
-
-        // Wait for Twilio's stream ID before starting the session.
-        const startSession = () => {
-            if (sessionRequested || !streamSid || openAiWs.readyState !== WebSocket.OPEN) return;
-            sessionRequested = true;
-            send({ type: 'session.start', session: {
-                model: MODEL,
-                instructions: VOICE_PROMPT,
-                audio: { format: { type: 'audio/pcmu', rate: 8000 }, output: { voice: VOICE } },
-                delegation: {
-                    type: 'responses',
-                    responses: { model: DELEGATED_MODEL, instructions: BACKEND_PROMPT, tools: TOOLS }
-                }
-            } });
-        };
-
-        openAiWs.on('open', () => {
-            console.log('Connected to GPT-Live-1');
-            startSession();
-        });
-
-        openAiWs.on('message', async (data) => {
-            try {
-                const event = JSON.parse(data);
-
-                if (event.type === 'session.started') {
-                    sessionReady = true;
-                    // Quote this ID if you ever need OpenAI's help with a call.
-                    console.log('GPT-Live-1 session', event.session?.id);
-                    send({ type: 'session.instructions.append', delegation_id: null,
-                        content: `Your first spoken line on this call is, verbatim: "${OPENING}"` });
-                    send({ type: 'session.commentary.append', delegation_id: null, content: OPENING });
-                } else if (event.type === 'session.output_audio.delta' && streamSid && connection.readyState === WebSocket.OPEN) {
-                    connection.send(JSON.stringify({ event: 'media', streamSid, media: { payload: event.delta } }));
-                } else if (event.type === 'response.event'
-                    && event.event?.type === 'response.output_item.done'
-                    && event.event.item?.type === 'function_call' && event.event.item.status === 'completed') {
-                    const { call_id, name, arguments: args } = event.event.item;
-                    console.log('Tool call:', name, args);
-                    const output = name === 'get_callback_reason'
-                        ? await getCallbackReason()
-                        : { error: 'unknown tool' };
-                    send({ type: 'response.item.create',
-                        item: { type: 'function_call_output', call_id, output: JSON.stringify(output) } });
-                    send({ type: 'response.create' });
-                } else if (event.type === 'session.output_transcript.delta') {
-                    console.log('Assistant:', event.delta);
-                } else if (event.type === 'error') {
-                    console.error('GPT-Live-1 error:', event.error);
-                }
-            } catch (error) { console.error('Error processing the GPT-Live-1 message:', error); }
-        });
-
-        connection.on('message', (message) => {
-            try {
-                const data = JSON.parse(message);
-
-                if (data.event === 'media' && sessionReady && openAiWs.readyState === WebSocket.OPEN) {
-                    send({ type: 'session.input_audio.append', audio: data.media.payload });
-                } else if (data.event === 'start') {
-                    streamSid = data.start.streamSid;
-                    console.log('Outgoing stream has started', streamSid);
-                    startSession();
-                } else if (data.event === 'stop') {
-                    close();
-                }
-            } catch (error) { console.error('Error parsing Twilio message:', error); }
-        });
-
-        connection.on('close', () => { close(); console.log('Call ended.'); });
-        connection.on('error', close);
-        openAiWs.on('close', (code, reason) => {
-            close();
-            console.log('Disconnected from GPT-Live-1', code, reason.toString());
-        });
-        openAiWs.on('error', (error) => { console.error('Error in the OpenAI WebSocket:', error); close(); });
+    app.post('/outbound-test',async(request,reply)=>{
+      if (!admin(request,reply)) return;
+      if (!validForm(request.body)) return reply.code(403).send({ok:false,error:'invalid_or_expired_form'});
+      const result=await reserve(request.body.id);
+      if (result.busy) return reply.code(409).send({ok:false,error:'recent_or_active_test_call',note:'Check Twilio call status before starting another test.'});
+      if (result.duplicate) return {ok:true,duplicate:true,jobNumber:result.row.job_number,dispatchState:result.row.dispatch_state};
+      console.log(`Outbound owner test reserved: Job #${result.row.job_number}; normal contact hours=${normalContactAllowedAt()}`);
+      const outcome=await dispatch(result.row);
+      return {ok:outcome.state==='accepted',jobNumber:result.row.job_number,dispatchState:outcome.state,note:outcome.state==='unknown'?'Do not retry until you check Twilio call logs.':'Only the owner number can be called.'};
     });
-});
-
-fastify.listen({ port: PORT }, async (err) => {
-    if (err) { console.error(err); process.exit(1); }
-    console.log(`Server is listening on port ${PORT}`);
-    await makeCall(TO);
-});
+    app.post('/outbound-test/voice',async(request,reply)=>{
+      if (!authorizedTwilio(request)) return reply.code(403).send('Forbidden');
+      const id=request.query?.id, sid=request.body?.CallSid;
+      if (!ID.test(id || '') || !SID.test(sid || '')) return reply.code(400).send('Invalid call');
+      const answered=String(request.body.AnsweredBy || 'unknown');
+      const row=(await pool.query(`UPDATE outbound_owner_tests SET call_sid=COALESCE(call_sid,$2),answered_by=COALESCE(answered_by,$3),updated_at=NOW() WHERE attempt_id=$1 AND (call_sid IS NULL OR call_sid=$2) AND dispatch_state<>'rejected' AND created_at>NOW()-INTERVAL '15 minutes' RETURNING *`,[id,sid,answered])).rows[0];
+      if (!row) return reply.code(404).send('Test not found');
+      const action=amdAction(row.answered_by);
+      console.log(`Outbound AMD: Job #${row.job_number} answeredBy=${row.answered_by} action=${action}`);
+      let body='<Hangup/>';
+      if (action==='voicemail') body=`<Say>${xml(`Hi, this is Mia, the virtual assistant for ${BUSINESS.name}. This is an outbound service-call test. Thank you.`)}</Say><Hangup/>`;
+      if (action==='human') body=`<Connect><Stream url="${xml(base.replace(/^https:/,'wss:')+'/media-stream')}"><Parameter name="OutboundTestId" value="${xml(id)}"/><Parameter name="OutboundTestToken" value="${streamToken(id,sid)}"/></Stream></Connect><Hangup/>`;
+      return reply.type('text/xml').send(`<?xml version="1.0" encoding="UTF-8"?><Response>${body}</Response>`);
+    });
+    app.post('/outbound-test/status',async(request,reply)=>{
+      if (!authorizedTwilio(request)) return reply.code(403).send('Forbidden');
+      const id=request.query?.id, sid=request.body?.CallSid, status=request.body?.CallStatus;
+      if (!ID.test(id || '') || !SID.test(sid || '') || !TERMINAL.includes(status)) return reply.code(400).send('Invalid status');
+      const row=(await pool.query(`UPDATE outbound_owner_tests SET call_sid=COALESCE(call_sid,$2),twilio_status=$3,updated_at=NOW() WHERE attempt_id=$1 AND (call_sid IS NULL OR call_sid=$2) RETURNING job_number`,[id,sid,status])).rows[0];
+      if (row) console.log(`Outbound test final status: Job #${row.job_number} ${status}`);
+      return reply.code(204).send();
+    });
+  }
+  return {init,register,claimStream,context:TEST_CONTEXT,opening:`Hi, this is Mia, the virtual assistant for ${BUSINESS.name}. I'm calling about your test AC service request. Is now a good time to talk?`};
+}
