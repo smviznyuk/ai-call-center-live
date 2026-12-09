@@ -28,7 +28,8 @@ import {
   SERVICE_PRICING,
   SILENCE_POLICY,
   LONG_CALL_POLICY,
-  getServiceFeeCents,
+  businessLocalClock,
+  resolveVisitPreference,
   buildBusinessPolicyPrompt,
 } from './business-policy.js';
 
@@ -52,7 +53,7 @@ if (!OWNER_PHONE_NUMBER) throw new Error('Missing OWNER_PHONE_NUMBER.');
 const MODEL = 'gpt-live-1';
 const ROUTER_MODEL = 'gpt-6-luna';
 const VOICE = 'marin';
-const USER_AGENT = `sv-ai-call-center/3.4-outbound-intake-policy-${BUSINESS_POLICY_VERSION}`;
+const USER_AGENT = `sv-ai-call-center/3.5-outbound-intake-policy-${BUSINESS_POLICY_VERSION}`;
 const PORT = process.env.PORT || 5050;
 const BUSINESS_TIMEZONE = BUSINESS.timezone;
 
@@ -99,6 +100,10 @@ Naturally collect what is useful for the service request:
 - urgency,
 - callback permission.
 Do not read this as a checklist and do not ask again for information already supplied.
+- You own the ordinary spoken intake. Explain the price proactively once and only restate it when the applicable fee changes or the caller asks. Do not delegate ordinary price/time questions.
+- If the caller repeats a broad date or says they are flexible, accept that preference and continue to the next missing field. Do not force a clock time.
+- Today at night is not a regular-hours option; use the current New York local clock supplied below. Offer the next regular-hours preference without promising availability.
+- A brief closing is sufficient; do not recite the entire address, problem, and price unless asked.
 
 BACKEND DELEGATION:
 - Delegate only when a real backend result or action is needed.
@@ -131,7 +136,7 @@ For incomplete but normal service intake, prefer action=continue.
 - A correction or change to the preference of the current unconfirmed request is ordinary service intake. It is NOT an existing-customer change requiring a transfer, including on an outbound test. Do not transfer merely because the customer asks when the exact time will be confirmed.
 - service_intake_active=true only if the caller is actively arranging service on this call (including a test lead when the caller agrees to discuss it); false for declined service, sales, scams, unrelated questions, or wrong numbers.
 - explicit_end_request=true only for a clear request to end, goodbye, refusal to continue or to stop calling. A simple okay/thanks in response to Mia's premature closing is NOT necessarily an explicit end request.
-- fee_disclosed_for_request=true only if Mia's actual transcript already states the fee for the latest requested time; for off-hours or ambiguous requests it must also explain the regular-hours $95 option and ask which option the customer prefers. Do not infer disclosure from policy or database values. Check the newest preference and actual spoken transcript.
+- fee_disclosed_for_request=true only if Mia's actual transcript already states the fee for the latest requested time; for off-hours or ambiguous requests the caller should have heard both rates and been offered the regular-hours option; if the caller already heard both options, do not require the same explanation or question again. Do not infer disclosure from policy or database values. Check the newest preference and actual spoken transcript.
 - current_request_update=true only for routine changes to this same unconfirmed intake, never for a request involving another existing job, a complaint, or a request for a human. For immediate danger, service_intake_active=false until safety is addressed; do not encourage waiting.
 
 APPOINTMENT EXTRACTION:
@@ -139,15 +144,20 @@ APPOINTMENT EXTRACTION:
 - Never infer calendar availability.
 - Preserve broad phrases such as "tomorrow morning" in requested_time_text.
 - Use requested_time_minutes=-1 when exact clock time is unknown or ambiguous.
+- For a single bounded window, return requested_window_start_minutes and requested_window_end_minutes as inclusive clock minutes (0..1439); use -1 for unknown. Do not set an exact minute for a window. For a window crossing midnight, end is less than start. If the window is described as before 6 PM use 1079, but if explicitly through 6 PM use 1080. For regular-hours preference use 480..1079. For a flexible day with no restriction, do not invent a window. If multiple incompatible windows are offered, leave endpoints unknown.
+- requested_date_local is YYYY-MM-DD in New York, or empty if unclear. Use the provided local date, never the UTC date. When refining a time window, retain the previously requested day unless the caller changes it.
+- visit_preference_changed=true ONLY for a new or explicitly revised visit preference in the current customer turn, including anytime/no preference. For acknowledgments, unrelated questions, or goodbye set false. If the caller repeats exactly the same preference, keep it unchanged. Retain previous date/time on such turns.
+- If the caller clearly accepts the $95 regular-hours alternative, encode that restriction in requested_time_text and window 480..1079, even without an exact hour. Do not infer acceptance solely from a vague acknowledgment. If caller says today, only remaining times today are possible; do not move the request to tomorrow without consent.
+- If the caller explicitly asks about price, set fee_question=true; otherwise false. If the caller repeats a broad answer or says no preference, do not force more clarification. For ordinary intake use action=continue and let Mia speak.
 - If exact clock time is known, convert to minutes after midnight in the business timezone.
 - An explicitly requested immediate visit such as "right now" or "today right now" means the current business-local time, not midnight. Use the provided business-local clock. Do not convert vague "today" or "as soon as possible" to an exact time.
 - A goodbye or acknowledgment alone does not change the requested time or urgency; preserve the previously known request.
 Examples: 6 AM=360; 8 AM=480; 10 AM=600; 6 PM=1080; 7:30 PM=1170.
 - Use the newest customer correction.
-- should_announce_fee=true when the current customer turn proposes or changes a visit time, including a broad window, or asks about the fee. Do not wait for an explicit pricing question.
+- should_announce_fee=true for the initial price disclosure, a change of applicable fee band, or an explicit fee question. A repeated preference or ordinary acknowledgment is not a reason to repeat rates.
 - requested_fee_band: regular if the requested window is entirely 8 AM to before 6 PM; off_hours if entirely before 8 AM or at/after 6 PM; ambiguous if it can fall in both; unknown if no visit preference exists. Do not invent clock minutes for a broad window. Preserve the latest known preference on acknowledgments or goodbyes. Exact times are priced by the application.
 - Do not decide the fee amount yourself; the application calculates it deterministically.
-- If a broad window crosses either pricing boundary, the voice assistant should state both fee options and ask which range the caller prefers. Do not send a duplicate clarification.
+- If a broad window crosses either pricing boundary, the voice assistant should explain both fee options once and ask which range the caller prefers once; if they remain flexible, move on. Do not send a duplicate clarification.
 
 INTENTS:
 service_request: normal HVAC/plumbing service request.
@@ -247,6 +257,11 @@ const ROUTE_TOOL = {
       },
       requested_time_minutes: { type: 'integer', minimum: -1, maximum: 1439 },
       requested_time_text: { type: 'string' },
+      requested_date_local: { type: 'string' },
+      requested_window_start_minutes: { type: 'integer', minimum: -1, maximum: 1439 },
+      requested_window_end_minutes: { type: 'integer', minimum: -1, maximum: 1439 },
+      visit_preference_changed: { type: 'boolean' },
+      fee_question: { type: 'boolean' },
       should_announce_fee: { type: 'boolean' },
       requested_fee_band: { type: 'string', enum: ['regular', 'off_hours', 'ambiguous', 'unknown'] },
       service_intake_active: { type: 'boolean' },
@@ -291,6 +306,11 @@ const ROUTE_TOOL = {
       'callback_decision',
       'requested_time_minutes',
       'requested_time_text',
+      'requested_date_local',
+      'requested_window_start_minutes',
+      'requested_window_end_minutes',
+      'visit_preference_changed',
+      'fee_question',
       'should_announce_fee',
       'requested_fee_band',
       'service_intake_active',
@@ -671,7 +691,7 @@ async function routeCallIntent(contextText) {
       reasoning: { effort: 'low' },
       tools: [ROUTE_TOOL],
       tool_choice: { type: 'function', name: 'route_call_intent' },
-      max_output_tokens: 1000,
+      max_output_tokens: 1400,
     }),
   });
 
@@ -937,12 +957,18 @@ fastify.register(async (instance) => {
     let shuttingDown = false;
     let twilioHangupRequested = false;
     let transferInProgress = false;
-    let currentServiceFeeCents = SERVICE_PRICING.regular.feeCents;
+    let currentServiceFeeCents = null;
+    let currentVisit = null;
+    let visitSaveChain = Promise.resolve();
+    let feeFallbackTimer = null;
+    let delegationInFlight = 0;
     let pendingServiceFee = null;
     let lastRequestedTimeMinutes = -1;
     let lastRequestedTimeText = '';
     let lastFeeAnnouncementKey = '';
     let lastFeeOfferBand = 'unknown';
+    let feeDisclosedForBand = false;
+    let bothRatesAlreadyExplained = false;
     let feeWrapupAttempted = false;
     let zipWrapupAttempted = false;
     let knownServiceZip = '';
@@ -1115,6 +1141,8 @@ fastify.register(async (instance) => {
     function clearAiTimers() {
       if (silenceMonitor) clearInterval(silenceMonitor);
       if (callbackOfferTimer) clearTimeout(callbackOfferTimer);
+      if (feeFallbackTimer) clearTimeout(feeFallbackTimer);
+      feeFallbackTimer = null;
       silenceMonitor = null;
       callbackOfferTimer = null;
     }
@@ -1324,7 +1352,7 @@ fastify.register(async (instance) => {
     async function applyCrmUpdate(decision) {
       const crm = normalizeCrm(decision.crm || {});
       if (crm.serviceZip) knownServiceZip = crm.serviceZip;
-      if (decision.requested_time_text) crm.requestedTimeText = decision.requested_time_text.trim();
+      // Scheduling fields are written together in flushPendingVisit, not separately.
 
       const meaningful = Object.fromEntries(
         Object.entries(crm).filter(([, value]) =>
@@ -1370,61 +1398,61 @@ fastify.register(async (instance) => {
       }
     }
 
-    async function applyRequestedTime(decision) {
-      const minutes = decision.requested_time_minutes;
-      const feeCents = getServiceFeeCents(minutes);
+    function hydrateVisit(job) {
+      if (currentVisit || !job) return;
+      const text = job.requested_time_text || '';
+      if (!text) return;
+      const dateValue = job.requested_date_local;
+      const date = dateValue instanceof Date ? dateValue.toISOString().slice(0,10) : dateValue || null;
+      currentServiceFeeCents = job.service_fee_cents ?? null;
+      currentVisit = {text, date, minutes: job.requested_time_minutes ?? null,
+        start: job.requested_window_start_minutes ?? null, end: job.requested_window_end_minutes ?? null,
+        feeCents: currentServiceFeeCents,
+        band: currentServiceFeeCents === 9500 ? 'regular' : currentServiceFeeCents === 15000 ? 'off_hours' : 'ambiguous'};
+      lastRequestedTimeText = text;
+      lastRequestedTimeMinutes = currentVisit.minutes ?? -1;
+    }
 
-      if (!feeCents) {
-        if (decision.requested_time_text) lastRequestedTimeText = decision.requested_time_text;
-        lastRequestedTimeMinutes = -1;
-        return;
-      }
-
-      lastRequestedTimeMinutes = minutes;
-      lastRequestedTimeText = decision.requested_time_text || '';
-
-      if (currentServiceFeeCents !== feeCents) {
-        currentServiceFeeCents = feeCents;
-        pendingServiceFee = {
-          feeCents,
-          requestedTimeMinutes: minutes,
-          requestedTimeText: lastRequestedTimeText,
-        };
-        console.log(`Service fee selected: $${feeCents / 100} for ${lastRequestedTimeText || `${minutes} minutes after midnight`}`);
-      }
-
-      if (currentJobNumber && (pendingServiceFee || lastRequestedTimeText)) {
+    function flushPendingVisit() {
+      visitSaveChain = visitSaveChain.catch(() => {}).then(async () => {
+        if (!currentJobNumber || !pendingServiceFee) return;
+        const update = pendingServiceFee;
         try {
-          const update = pendingServiceFee || {
-            feeCents,
-            requestedTimeMinutes: minutes,
-            requestedTimeText: lastRequestedTimeText,
-          };
-
-          await updateJobServiceFee({
-            jobNumber: currentJobNumber,
-            serviceFeeCents: update.feeCents,
-            requestedTimeText: update.requestedTimeText || null,
-            requestedTimeMinutes: update.requestedTimeMinutes,
-          });
-
-          console.log(`CRM service fee updated: Job #${currentJobNumber} -> $${update.feeCents / 100}`);
-          pendingServiceFee = null;
+          const saved = await updateJobServiceFee({jobNumber: currentJobNumber, ...update});
+          if (!saved) throw new Error('Job not found during scheduling update');
+          if (pendingServiceFee === update) pendingServiceFee = null;
+          console.log(`CRM service fee updated: Job #${currentJobNumber} -> ${update.serviceFeeCents === null ? 'pending (no single fee)' : '$'+update.serviceFeeCents/100}`);
         } catch (error) {
           console.error('CRM service fee update error:', error);
         }
+      });
+      return visitSaveChain;
+    }
+
+    async function applyRequestedTime(decision, now = new Date()) {
+      // An acknowledgment or goodbye cannot erase a previously captured preference.
+      const text = typeof decision.requested_time_text === 'string' ? decision.requested_time_text.trim() : '';
+      if (decision.service_intake_active && text && (decision.visit_preference_changed || !currentVisit)) {
+        const next = resolveVisitPreference(decision, now);
+        if (JSON.stringify(next) !== JSON.stringify(currentVisit)) {
+          currentVisit = next;
+          currentServiceFeeCents = next.feeCents;
+          lastRequestedTimeText = next.text;
+          lastRequestedTimeMinutes = next.minutes ?? -1;
+          pendingServiceFee = {serviceFeeCents: next.feeCents, requestedTimeText: next.text,
+            requestedTimeMinutes: next.minutes, requestedDateLocal: next.date,
+            requestedWindowStartMinutes: next.start, requestedWindowEndMinutes: next.end};
+          console.log(`Service fee selected: ${next.feeCents === null ? 'pending' : '$'+next.feeCents/100} for ${next.text}`);
+        }
       }
+      if (pendingServiceFee) await flushPendingVisit();
     }
 
     function requestedFeeBand(decision) {
-      const fee = getServiceFeeCents(decision.requested_time_minutes);
-      if (fee === SERVICE_PRICING.regular.feeCents) return 'regular';
-      if (fee === SERVICE_PRICING.offHours.feeCents) return 'off_hours';
-      return ['regular', 'off_hours', 'ambiguous'].includes(decision.requested_fee_band)
-        ? decision.requested_fee_band : 'unknown';
+      return currentVisit?.band || 'unknown';
     }
 
-    function feeOfferText(band, language) {
+    function feeOfferText(band, language, flexible = false) {
       const regular = SERVICE_PRICING.regular.feeCents / 100;
       const off = SERVICE_PRICING.offHours.feeCents / 100;
       const ru = language === 'ru', es = language === 'es';
@@ -1436,6 +1464,10 @@ fastify.register(async (instance) => {
         ? `Вне обычных часов выезд стоит $${off}. Если вам удобно подождать до обычных часов, с 8 утра до 6 вечера, выезд стоит $${regular}. Какой вариант вам подходит?`
         : es ? `Fuera del horario regular, la visita cuesta $${off}. Si puede esperar al horario regular, de 8 a. m. a antes de las 6 p. m., cuesta $${regular}. ¿Qué opción prefiere?`
         : `Just so you know, the after-hours service call is $${off}. If you can wait until regular hours, from 8 AM to before 6 PM, it's $${regular}. Which option works better for you?`;
+      if (flexible) return ru
+        ? `Выезд с 8 утра до 6 вечера стоит $${regular}, в остальное время — $${off}. Итоговый тариф зависит от согласованного времени.`
+        : es ? `La visita cuesta $${regular} en horario regular y $${off} fuera de ese horario. La tarifa depende de la hora confirmada.`
+        : `The service call is $${regular} during regular hours and $${off} after hours. The final fee depends on the confirmed visit time.`;
       return ru
         ? `Выезд с 8 утра до 6 вечера стоит $${regular}, в остальное время — $${off}. Какое время вам подходит?`
         : es ? `La visita de 8 a. m. a antes de las 6 p. m. cuesta $${regular}; fuera de ese horario, $${off}. ¿Qué horario prefiere?`
@@ -1445,23 +1477,48 @@ fastify.register(async (instance) => {
     function maybeAnnounceServiceFee(decision, turnId, wrappingUp = false) {
       if (!decision.service_intake_active || decision.explicit_end_request || transferInProgress || shuttingDown || twilioHangupRequested) return false;
       if (currentCustomerTurnId > turnId || customerTurnBuffer.trim()) return false;
+      if (/\b(gas smell|smell of gas|carbon monoxide|fire|smoke)\b/i.test(decision.crm?.problem_summary || '')) return false;
       const band = requestedFeeBand(decision);
       if (band !== lastFeeOfferBand) {
         lastFeeOfferBand = band;
         lastFeeAnnouncementKey = '';
         feeWrapupAttempted = false;
+        feeDisclosedForBand = false;
       }
-      if (decision.fee_disclosed_for_request) return false;
-      if (!wrappingUp && !decision.should_announce_fee && band === 'unknown') return false;
-      if (wrappingUp ? feeWrapupAttempted : lastFeeAnnouncementKey === band) return false;
-      if (wrappingUp) feeWrapupAttempted = true;
-      lastFeeAnnouncementKey = band;
-      // One reminder per price band, with one additional chance at routine closing.
-      // Immediate danger takes priority; do not offer waiting when the router sees it.
-      if (/\b(gas smell|smell of gas|carbon monoxide|fire|smoke)\b/i.test(decision.crm?.problem_summary || '')) return false;
-      console.log(`Intake fee reminder: Job #${currentJobNumber || '?'} band=${band} wrapup=${wrappingUp}`);
-      send({ type: 'session.commentary.append', delegation_id: null, content: feeOfferText(band, decision.crm?.preferred_language) });
-      return true;
+      // The router sees the actual transcript, but may be racing the current reply.
+      // Do not inject routine commentary into a voice reply already in progress.
+      if (decision.fee_disclosed_for_request && decision.requested_fee_band === band) {
+        feeDisclosedForBand = true;
+        if (band === 'off_hours' || band === 'ambiguous') bothRatesAlreadyExplained = true;
+      }
+      if (feeDisclosedForBand || (band === 'ambiguous' && bothRatesAlreadyExplained) || lastFeeAnnouncementKey === band) return false;
+      if (wrappingUp && feeWrapupAttempted) return false;
+      if (!wrappingUp && !decision.should_announce_fee && !decision.fee_question) return false;
+      const customerActivityAt = lastCustomerTranscriptAt;
+      const voiceHasResponded = () => Math.max(lastAssistantAudioAt, lastAssistantTranscriptAt) > customerActivityAt;
+      const speak = () => {
+        if (currentCustomerTurnId !== turnId || customerTurnBuffer.trim() || lastCustomerTranscriptAt !== customerActivityAt ||
+            shuttingDown || twilioHangupRequested || transferInProgress || delegationInFlight || lastFeeAnnouncementKey === band) return false;
+        lastFeeAnnouncementKey = band;
+        if (wrappingUp) feeWrapupAttempted = true;
+        console.log(`Intake fee fallback: Job #${currentJobNumber || '?'} band=${band} wrapup=${wrappingUp}`);
+        send({ type: 'session.commentary.append', delegation_id: null, content: feeOfferText(band, decision.crm?.preferred_language,
+          /\b(anytime|no preference|whenever|flexible)\b/i.test(currentVisit?.text || '')) });
+        return true;
+      };
+      if (wrappingUp) {
+        // Only at a routine closing: give one chance to disclose missing price.
+        if (Date.now() - Math.max(lastAssistantAudioAt,lastAssistantTranscriptAt) < 1200) return false;
+        return speak();
+      }
+      if (feeFallbackTimer) clearTimeout(feeFallbackTimer);
+      if (!voiceHasResponded()) {
+        feeFallbackTimer = setTimeout(() => {
+          feeFallbackTimer = null;
+          if (!voiceHasResponded()) speak();
+        }, 2200);
+      }
+      return false;
     }
 
     function checkRoutineIntakeClosing(decision, turnId) {
@@ -1543,9 +1600,13 @@ Current business-local time: ${new Intl.DateTimeFormat('en-US', { timeZone: BUSI
 Job: ${currentJobNumber ? `#${currentJobNumber}` : 'not ready yet'}
 Transfer in progress: ${transferInProgress ? 'yes' : 'no'}
 Call ending: ${twilioHangupRequested ? 'yes' : 'no'}
-Current CRM service fee: $${currentServiceFeeCents / 100}
+Current selected service fee: ${currentServiceFeeCents === null ? 'pending / no single fee' : '$'+currentServiceFeeCents/100}${pendingServiceFee ? ' (not yet persisted)' : ''}
 Latest requested time text: ${lastRequestedTimeText || '(none)'}
 Latest exact requested minutes: ${lastRequestedTimeMinutes}
+Latest requested local date: ${currentVisit?.date || '(unknown)'}
+Latest window start/end minutes: ${currentVisit?.start ?? -1}/${currentVisit?.end ?? -1}
+Latest computed price band: ${currentVisit?.band || 'unknown'}
+Both rate options previously disclosed (router observation): ${bothRatesAlreadyExplained ? 'yes' : 'not established'}
 Known service ZIP (from this intake): ${knownServiceZip || '(missing)'}
 A default CRM fee is provisional; it does not mean the fee was disclosed or accepted. Routine updates to the current unconfirmed request do not require existing-Job lookup or transfer.
 No appointment time is confirmed by backend yet. Any caller-provided time is a preference/request only.
@@ -1583,6 +1644,7 @@ ${recentConversationText() || '(No transcript available yet.)'}
       }
 
       handledDelegations.add(delegationId);
+      delegationInFlight += 1;
       console.log(`Live delegation created: ${delegationId}`);
       clearTwilioAudio();
 
@@ -1620,6 +1682,7 @@ Resolve the backend request using only verified call state and known business ru
         };
       } finally {
         clearTimeout(timeout);
+        delegationInFlight -= 1;
       }
 
       if (shuttingDown || twilioHangupRequested || transferInProgress) return;
@@ -1662,7 +1725,7 @@ Resolve the backend request using only verified call state and known business ru
       });
     }
 
-    async function applySemanticDecision(decision, turnId, trigger) {
+    async function applySemanticDecision(decision, turnId, trigger, requestTime) {
       if (decision.current_request_update && decision.intent === 'existing_customer_issue' && decision.action === 'transfer_to_human') {
         console.log('Routine current-request update: transfer suppressed');
         decision.action = 'continue';
@@ -1675,7 +1738,7 @@ Resolve the backend request using only verified call state and known business ru
         console.error('CRM decision update error:', error);
       }
       try {
-        await applyRequestedTime(decision);
+        await applyRequestedTime(decision, requestTime);
       } catch (error) {
         console.error('Requested time decision update error:', error);
       }
@@ -1697,6 +1760,8 @@ Resolve the backend request using only verified call state and known business ru
       }
 
       if (decision.action === 'clarify') {
+        // Ordinary intake clarification belongs to the voice model.
+        if (decision.service_intake_active && !callbackOfferPending) { maybeAnnounceServiceFee(decision, turnId); return; }
         send({
           type: 'session.commentary.append',
           delegation_id: null,
@@ -1735,6 +1800,7 @@ Resolve the backend request using only verified call state and known business ru
       }
 
       if (decision.action === 'end_call') {
+        if (currentCustomerTurnId > turnId || customerTurnBuffer.trim()) return;
         if (checkRoutineIntakeClosing(decision, turnId)) return;
         clearTwilioAudio();
         await speakAndEnd(
@@ -1749,26 +1815,7 @@ Resolve the backend request using only verified call state and known business ru
       try {
         const requestTime = new Date();
         const decision = await routeCallIntent(buildRouterContext(turnText));
-        const timeText = typeof decision.requested_time_text === 'string'
-          ? decision.requested_time_text.trim().toLowerCase().replace(/[.!?]+$/, '')
-          : '';
-        // Do not let a relative "right now" request become 00:00.
-        if (/^(?:today\s+)?(?:right now|now)$/.test(timeText)) {
-          const previousText = lastRequestedTimeText.trim().toLowerCase().replace(/[.!?]+$/, '');
-          if (previousText === timeText && Number.isInteger(lastRequestedTimeMinutes) && lastRequestedTimeMinutes >= 0 && lastRequestedTimeMinutes < 1440) {
-            decision.requested_time_minutes = lastRequestedTimeMinutes;
-          } else {
-            const parts = new Intl.DateTimeFormat('en-US', {
-              timeZone: BUSINESS_TIMEZONE, hour: '2-digit', minute: '2-digit', hourCycle: 'h23',
-            }).formatToParts(requestTime);
-            const hour = Number(parts.find((part) => part.type === 'hour')?.value);
-            const minute = Number(parts.find((part) => part.type === 'minute')?.value);
-            if (Number.isInteger(hour) && hour >= 0 && hour < 24 && Number.isInteger(minute) && minute >= 0 && minute < 60) {
-              decision.requested_time_minutes = hour * 60 + minute;
-            }
-          }
-        }
-        await applySemanticDecision(decision, turnId, trigger);
+        await applySemanticDecision(decision, turnId, trigger, requestTime);
       } catch (error) {
         console.error('Semantic router error:', error);
       }
@@ -1940,7 +1987,7 @@ Resolve the backend request using only verified call state and known business ru
         type: 'session.start',
         session: {
           model: MODEL,
-          instructions: isOutboundTest ? VOICE_PROMPT + outboundTest.context : VOICE_PROMPT,
+          instructions: VOICE_PROMPT + `\nBusiness local date/time at call start: ${new Intl.DateTimeFormat('en-US', {timeZone: BUSINESS_TIMEZONE, dateStyle:'full', timeStyle:'short'}).format(new Date())} (New York). Use this New York clock, not UTC. The backend can provide current time if actually needed.\n` + (isOutboundTest ? outboundTest.context : ''),
           delegation: { type: 'client' },
           audio: {
             format: { type: 'audio/pcmu', rate: 8000 },
@@ -1999,6 +2046,8 @@ Resolve the backend request using only verified call state and known business ru
 
         if (event.type === 'session.input_transcript.delta') {
           console.log('Customer:', event.delta);
+          if (feeFallbackTimer) clearTimeout(feeFallbackTimer);
+          feeFallbackTimer = null;
           finalizeAssistantReadableTurn();
           lastCustomerTranscriptAt = Date.now();
           cancelPendingSilenceEnd();
@@ -2081,7 +2130,7 @@ Resolve the backend request using only verified call state and known business ru
               currentPublicBaseUrl = test.base;
               currentCustomerId = test.job.customer_id;
               currentJobNumber = test.job.job_number;
-              currentServiceFeeCents = test.job.service_fee_cents || currentServiceFeeCents;
+              hydrateVisit(test.job);
               callStartMs = Date.now();
               console.log(`Outbound test media linked: Job #${currentJobNumber}`);
               streamAuthorized = true;
@@ -2116,8 +2165,7 @@ Resolve the backend request using only verified call state and known business ru
               });
               currentJobNumber = job.job_number;
               flushPendingReadableTurns();
-              currentServiceFeeCents = job.service_fee_cents || currentServiceFeeCents;
-              lastRequestedTimeText = job.requested_time_text || lastRequestedTimeText;
+              hydrateVisit(job);
               console.log(`CRM job ready: #${job.job_number}`);
 
               if (pendingCrm) {
@@ -2134,18 +2182,7 @@ Resolve the backend request using only verified call state and known business ru
                 }
               }
 
-              if (pendingServiceFee) {
-                await updateJobServiceFee({
-                  jobNumber: currentJobNumber,
-                  serviceFeeCents: pendingServiceFee.feeCents,
-                  requestedTimeText: pendingServiceFee.requestedTimeText || null,
-                  requestedTimeMinutes: pendingServiceFee.requestedTimeMinutes,
-                });
-                console.log(
-                  `CRM service fee updated after job creation: Job #${currentJobNumber} -> $${pendingServiceFee.feeCents / 100}`
-                );
-                pendingServiceFee = null;
-              }
+              if (pendingServiceFee) await flushPendingVisit();
 
               await flushTranscript();
               void maybeHandleSpecialResume();
@@ -2200,7 +2237,7 @@ async function start() {
     await fastify.listen({ port: PORT, host: '0.0.0.0' });
     console.log(`AI Call Center listening on port ${PORT}`);
     console.log('Thumbtack endpoint: /thumbtack/webhook');
-    console.log('Intake policy v3.4: ZIP and proactive fee reminders enabled');
+    console.log('Intake policy v3.5: visit windows, nullable fee, single voice intake enabled');
     console.log('Thumbtack parser version: 3.1');
     void logThumbtackCrmCoverage().catch((error) =>
       console.warn('Thumbtack CRM coverage unavailable:', error.code || error.name));
