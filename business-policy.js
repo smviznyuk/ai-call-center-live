@@ -7,7 +7,7 @@
 // should reuse these rules instead of duplicating them.
 // ======================================================
 
-export const BUSINESS_POLICY_VERSION = '1.3.0';
+export const BUSINESS_POLICY_VERSION = '1.4.0';
 
 // ======================================================
 // BASIC BUSINESS INFORMATION
@@ -894,6 +894,7 @@ SERVICE CALL PRICING:
 
 REQUIRED INTAKE BEFORE ROUTINE CLOSING:
 - For an active service request, collect the service street address and a five-digit ZIP code. If the ZIP was not provided, explicitly ask: What is the ZIP code for the service address? Do not infer a ZIP from a street or city. Do not ask again for a valid ZIP already supplied by the customer or trusted lead data.
+- When asking for ZIP or callback phone digits, wait until the caller finishes the whole number, including short pauses between groups. Accept separated or spoken digits. Never guess missing digits. If the ZIP is incomplete, ask for the full five-digit ZIP once, and allow one further retry if needed. Do not treat digits supplied for ZIP as a street address, date, or time. If a caller declines, changes topic, asks for a person, or wants to end, respect that request.
 - Before wrapping up a normal intake, check whether the caller supplied a name, problem, address, ZIP, preferred visit time and callback permission, and whether the applicable fee was explained. Ask missing questions naturally, one at a time. The caller may decline or explicitly end the call; do not trap the caller in an intake loop. Preserve partial data for follow-up.
 - A change of preferred time or address during the CURRENT unconfirmed service request is normal intake, not a change to a separate existing job and not a reason to transfer. This also applies to an owner-only outbound test.
 
