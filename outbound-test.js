@@ -7,7 +7,7 @@ OWNER-ONLY OUTBOUND TEST: This call is to the owner, who is role-playing a custo
 The synthetic lead is Alex, requesting AC service because the AC is running but not cooling.
 No appointment, address, or visit time is confirmed. Do not ask for information already supplied, but allow the test caller to correct it.
 You initiated the call: introduce yourself as the virtual assistant for the company, explain the test service request, and ask if now is a good time to talk.
-If the caller declines or asks to stop, politely finish the call. No real technician, booking, or notification is being dispatched.
+If the caller declines or asks to stop, politely finish the call. No real technician, booking, or notification is being dispatched. Role-play the normal closing: you will check with the technician and call back as soon as possible to confirm the requested appointment. In this test no actual callback is sent.
 Human transfer is disabled in this test because the called number is the owner. Do not promise a transfer.
 `;
 const DEFAULT_BASE = 'https://speech-assistant-openai-gpt-live-1-node.onrender.com';
@@ -40,6 +40,7 @@ export function createOutboundTest({pool, env=process.env, fetchImpl=globalThis.
   const owner=phone(env.OWNER_PHONE_NUMBER), from=phone(BUSINESS.publicPhone);
   const base=String(env.OUTBOUND_PUBLIC_BASE_URL || env.RENDER_EXTERNAL_URL || DEFAULT_BASE).replace(/\/$/,'');
   const configured=secret.length>=32 && Boolean(account && auth && owner && from && owner!==from && /^https:\/\/[A-Za-z0-9.-]+$/.test(base));
+  const asyncAmd = String(env.OUTBOUND_TEST_ASYNC_AMD || 'true').toLowerCase() !== 'false';
   let ready=false;
   const sign=(text)=>crypto.createHmac('sha256',secret).update(text).digest('hex');
   const streamToken=(id,sid)=>sign(`stream:${id}:${sid}`);
@@ -81,7 +82,7 @@ export function createOutboundTest({pool, env=process.env, fetchImpl=globalThis.
         updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
       )`);
       ready=true;
-      console.log('Outbound owner test: enabled; automatic customer dialing: OFF');
+      console.log(`Outbound owner test: enabled; AMD=${asyncAmd ? 'async' : 'sync'}; automatic customer dialing: OFF`);
     } catch(e) { console.error('Outbound owner test initialization failed:',e.code || e.name); }
   }
   async function reserve(id) {
@@ -102,7 +103,8 @@ export function createOutboundTest({pool, env=process.env, fetchImpl=globalThis.
   }
   async function dispatch(row) {
     const id=row.attempt_id;
-    const payload=new URLSearchParams({To:owner,From:from,Url:`${base}/outbound-test/voice?id=${id}`,Method:'POST',MachineDetection:'DetectMessageEnd',AsyncAmd:'false',Timeout:'25',StatusCallback:`${base}/outbound-test/status?id=${id}`,StatusCallbackMethod:'POST',StatusCallbackEvent:'completed'});
+    const payload=new URLSearchParams({To:owner,From:from,Url:`${base}/outbound-test/voice?id=${id}`,Method:'POST',MachineDetection:asyncAmd?'Enable':'DetectMessageEnd',AsyncAmd:asyncAmd?'true':'false',Timeout:'25',StatusCallback:`${base}/outbound-test/status?id=${id}`,StatusCallbackMethod:'POST',StatusCallbackEvent:'completed'});
+    if (asyncAmd) { payload.set('AsyncAmdStatusCallback',`${base}/outbound-test/amd?id=${id}`); payload.set('AsyncAmdStatusCallbackMethod','POST'); }
     let state='unknown', sid=null;
     try {
       const resp=await fetchImpl(`https://api.twilio.com/2010-04-01/Accounts/${encodeURIComponent(account)}/Calls.json`,{method:'POST',headers:{Authorization:'Basic '+Buffer.from(`${account}:${auth}`).toString('base64'),'Content-Type':'application/x-www-form-urlencoded'},body:payload,signal:AbortSignal.timeout(15_000)});
@@ -120,7 +122,7 @@ export function createOutboundTest({pool, env=process.env, fetchImpl=globalThis.
     const client=await pool.connect();
     try {
       await client.query('BEGIN');
-      const row=(await client.query(`UPDATE outbound_owner_tests SET stream_claimed=TRUE,updated_at=NOW() WHERE attempt_id=$1 AND call_sid=$2 AND answered_by='human' AND stream_claimed=FALSE AND created_at>NOW()-INTERVAL '15 minutes' RETURNING job_number`,[id,sid])).rows[0];
+      const row=(await client.query(`UPDATE outbound_owner_tests SET stream_claimed=TRUE,updated_at=NOW() WHERE attempt_id=$1 AND call_sid=$2 AND (answered_by='human' OR ($3::boolean AND answered_by='pending')) AND stream_claimed=FALSE AND (twilio_status IS NULL OR NOT (twilio_status=ANY($4::text[]))) AND created_at>NOW()-INTERVAL '15 minutes' RETURNING job_number`,[id,sid,asyncAmd,TERMINAL])).rows[0];
       if (!row) { await client.query('ROLLBACK'); return null; }
       const job=(await client.query('UPDATE jobs SET twilio_call_sid=$2,updated_at=NOW() WHERE job_number=$1 AND (twilio_call_sid IS NULL OR twilio_call_sid=$2) RETURNING *',[row.job_number,sid])).rows[0];
       if (!job) throw Error('Outbound test Job missing or already linked to another call');
@@ -148,15 +150,36 @@ export function createOutboundTest({pool, env=process.env, fetchImpl=globalThis.
       if (!authorizedTwilio(request)) return reply.code(403).send('Forbidden');
       const id=request.query?.id, sid=request.body?.CallSid;
       if (!ID.test(id || '') || !SID.test(sid || '')) return reply.code(400).send('Invalid call');
-      const answered=String(request.body.AnsweredBy || 'unknown');
+      const webhookAt=Date.now();
+      const answered=asyncAmd ? 'pending' : String(request.body.AnsweredBy || 'unknown');
       const row=(await pool.query(`UPDATE outbound_owner_tests SET call_sid=COALESCE(call_sid,$2),answered_by=COALESCE(answered_by,$3),updated_at=NOW() WHERE attempt_id=$1 AND (call_sid IS NULL OR call_sid=$2) AND dispatch_state<>'rejected' AND created_at>NOW()-INTERVAL '15 minutes' RETURNING *`,[id,sid,answered])).rows[0];
       if (!row) return reply.code(404).send('Test not found');
-      const action=amdAction(row.answered_by);
+      const action=asyncAmd && row.answered_by==='pending' ? 'connect_pending' : amdAction(row.answered_by);
       console.log(`Outbound AMD: Job #${row.job_number} answeredBy=${row.answered_by} action=${action}`);
       let body='<Hangup/>';
-      if (action==='voicemail') body=`<Say>${xml(`Hi, this is Mia, the virtual assistant for ${BUSINESS.name}. This is an outbound service-call test. Thank you.`)}</Say><Hangup/>`;
-      if (action==='human') body=`<Connect><Stream url="${xml(base.replace(/^https:/,'wss:')+'/media-stream')}"><Parameter name="OutboundTestId" value="${xml(id)}"/><Parameter name="OutboundTestToken" value="${streamToken(id,sid)}"/></Stream></Connect><Hangup/>`;
+      if (!asyncAmd && action==='voicemail') body=`<Say>${xml(`Hi, this is Mia, the virtual assistant for ${BUSINESS.name}. This is an outbound service-call test. Thank you.`)}</Say><Hangup/>`;
+      if (action==='human' || action==='connect_pending') body=`<Connect><Stream url="${xml(base.replace(/^https:/,'wss:')+'/media-stream')}"><Parameter name="OutboundTestId" value="${xml(id)}"/><Parameter name="OutboundTestToken" value="${streamToken(id,sid)}"/><Parameter name="AnswerWebhookMs" value="${webhookAt}"/></Stream></Connect><Hangup/>`;
       return reply.type('text/xml').send(`<?xml version="1.0" encoding="UTF-8"?><Response>${body}</Response>`);
+    });
+    app.post('/outbound-test/amd',async(request,reply)=>{
+      if (!asyncAmd || !authorizedTwilio(request)) return reply.code(403).send('Forbidden');
+      const id=request.query?.id, sid=request.body?.CallSid, answered=String(request.body?.AnsweredBy || '');
+      if (!ID.test(id || '') || !SID.test(sid || '') || !['human','machine_start','machine_end_beep','machine_end_silence','machine_end_other','fax','unknown'].includes(answered)) return reply.code(400).send('Invalid AMD result');
+      const row=(await pool.query(`UPDATE outbound_owner_tests SET call_sid=COALESCE(call_sid,$2),answered_by=$3,updated_at=NOW()
+        WHERE attempt_id=$1 AND (call_sid IS NULL OR call_sid=$2) AND dispatch_state<>'rejected'
+        AND (answered_by IS NULL OR answered_by='pending' OR answered_by=$3)
+        AND (twilio_status IS NULL OR NOT (twilio_status=ANY($4::text[]))) AND created_at>NOW()-INTERVAL '15 minutes' RETURNING job_number`,[id,sid,answered,TERMINAL])).rows[0];
+      if (!row) return reply.code(204).send();
+      console.log(`Outbound async AMD: Job #${row.job_number} answeredBy=${answered} detection_ms=${request.body.MachineDetectionDuration || 'unknown'}`);
+      // Fast mode is only for owner tests. Non-human results stop the live test.
+      // No voicemail message is promised here; synchronous mode retains that test.
+      if (answered!=='human') {
+        try {
+          const resp=await fetchImpl(`https://api.twilio.com/2010-04-01/Accounts/${encodeURIComponent(account)}/Calls/${encodeURIComponent(sid)}.json`,{method:'POST',headers:{Authorization:'Basic '+Buffer.from(`${account}:${auth}`).toString('base64'),'Content-Type':'application/x-www-form-urlencoded'},body:new URLSearchParams({Status:'completed'}),signal:AbortSignal.timeout(8000)});
+          if (!resp.ok) { console.warn(`Outbound AMD stop failed: HTTP ${resp.status}`); return reply.code(502).send('Unable to stop test call'); }
+        } catch(e) { console.warn('Outbound AMD stop failed:',e.name); return reply.code(502).send('Unable to stop test call'); }
+      }
+      return reply.code(204).send();
     });
     app.post('/outbound-test/status',async(request,reply)=>{
       if (!authorizedTwilio(request)) return reply.code(403).send('Forbidden');
@@ -167,5 +190,5 @@ export function createOutboundTest({pool, env=process.env, fetchImpl=globalThis.
       return reply.code(204).send();
     });
   }
-  return {init,register,claimStream,context:TEST_CONTEXT,opening:`Hi, this is Mia, the virtual assistant for ${BUSINESS.name}. I'm calling about your test AC service request. Is now a good time to talk?`};
+  return {init,register,claimStream,context:TEST_CONTEXT,opening:`Hi, this is Mia, the virtual assistant for ${BUSINESS.name}. I'm calling about your AC service request. Is now a good time?`};
 }
