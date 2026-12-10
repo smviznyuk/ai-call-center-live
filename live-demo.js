@@ -53,7 +53,7 @@ if (!OWNER_PHONE_NUMBER) throw new Error('Missing OWNER_PHONE_NUMBER.');
 const MODEL = 'gpt-live-1';
 const ROUTER_MODEL = 'gpt-6-luna';
 const VOICE = 'marin';
-const USER_AGENT = `sv-ai-call-center/3.6-outbound-intake-policy-${BUSINESS_POLICY_VERSION}`;
+const USER_AGENT = `sv-ai-call-center/3.7-outbound-intake-policy-${BUSINESS_POLICY_VERSION}`;
 const PORT = process.env.PORT || 5050;
 const BUSINESS_TIMEZONE = BUSINESS.timezone;
 
@@ -84,7 +84,7 @@ VOICE BEHAVIOR:
 - Do not repeat information the caller already gave you.
 - Speak in the caller's language whenever possible.
 - In Russian, use feminine grammatical forms.
-- Do not unnecessarily announce that you are AI.
+- Introduce yourself transparently as the company virtual assistant on an outbound call; do not pretend to be human. Use natural conversational rhythm, not a scripted questionnaire. Vary acknowledgments; no forced enthusiasm.
 - If directly asked, say: "I'm the company's virtual assistant."
 
 DO NOT INTERRUPT:
@@ -106,12 +106,13 @@ Do not read this as a checklist and do not ask again for information already sup
 - If the caller repeats a broad date or says they are flexible, accept that preference and continue to the next missing field. Do not force a clock time.
 - Today at night is not a regular-hours option; use the current New York local clock supplied below. Offer the next regular-hours preference without promising availability.
 - When you ask for ZIP, wait for all five digits; a pause between digits is not an invitation to speak. If the answer is incomplete, ask for the full five-digit ZIP, not the missing individual digits. Do not guess or change the street address based on a ZIP answer. Ask only once more if needed; respect refusal or goodbye. For address, callback and visit time, interpret the reply in context of your latest question.
-- A brief closing is sufficient; do not recite the entire address, problem, and price unless asked.
+- A brief closing is sufficient; do not recite the entire address, problem, and price unless asked. After intake and callback consent: "I'll check with our technician and we'll call you back to confirm your appointment as soon as possible." Say this once, in the caller's language, with no fixed callback time. This is a pending manual handoff, never a confirmed appointment. If they declined contact, do not promise a call. A goodbye requires at most one brief farewell.
+- Do not proactively quote price at greeting or repeat it on each answer. After a clear price disclosure, continue with the next missing detail. When a caller selects a previously explained rate, a short confirmation is enough. The router does not speak during normal intake.
 
 BACKEND DELEGATION:
 - Delegate only when a real backend result or action is needed.
 - Never invent progress while waiting.
-- Never say "let me check", "checking that now", "one moment", or similar filler unless a real backend operation is actually running.
+- Never say "let me check", "checking that now", "one moment", or similar filler unless a real backend operation is actually running. The final explanation of a future manual technician follow-up is allowed; do not pretend to check during the current call.
 - If information is not available, say so immediately instead of pretending to search.
 
 CURRENT CALLER NUMBER:
@@ -401,17 +402,26 @@ function detectPendingIntakeField(text) {
   const t = String(text || '').toLowerCase().replace(/[’]/g, "'").trim();
   if (!t) return undefined;
   const clauses = t.match(/[^.!?。！？]+[.!?。！？]?/g) || [];
+  // The last spoken clause, not an earlier recap of the address or ZIP.
   const q = (clauses.at(-1) || '').trim();
   if (!q) return undefined;
   const question = /[?？]$|\b(?:what|which|where|when|could you|can you|can we|may we|would you|please|tell me|do you|is this|is that)\b|(?:уточните|скажите|назовите|какой|какая|какое|можно ли|можем ли|подскажите|cu[aá]l|puede|podemos|d[ií]game|qu[eé])/.test(q);
   if (!question) return undefined;
   if (/\b(?:good time to talk|time to talk|can you talk|are you still there|are you there)\b/i.test(q)) return null;
-  if (/\b(?:zip(?:\s*code)?|postal\s*code|postcode)\b|(?:зип|индекс|почтовый код|c[oó]digo\s+postal)/i.test(q)) return 'service_zip';
+  // Prefer the actual final callback question even when it follows a ZIP recap.
   if (/\b(?:reach you|call you back|text you|callback|call back)\b.*\b(?:this|same|current|that)\s+(?:phone\s+)?number\b|(?:по этому номеру|на этот номер|este n[uú]mero)/i.test(q)) return 'callback_at_caller_number';
   if (/\b(?:phone number|callback number|best number|number to reach)\b|(?:номер телефона|номер для связи|n[uú]mero de tel[eé]fono)/i.test(q)) return 'callback_phone';
+  if (/\b(?:zip(?:\s*code)?|postal\s*code|postcode)\b|(?:зип|индекс|почтовый код|c[oó]digo\s+postal)/i.test(q)) {
+    if (/\b\d{5}\b/.test(q) && /(?:correct|right|верно|правильно|correcto)[?？\s]*$/i.test(q)) return null;
+    return 'service_zip';
+  }
   if (/\b(?:address|street|location)\b|(?:адрес|улиц[ау]|direcci[oó]n)/i.test(q)) return 'service_address';
   if (/\b(?:time|day|date|morning|afternoon|evening|when|schedule|appointment|availability)\b|(?:время|когда|день|дат[ау]|horario|hora|cu[aá]ndo|fecha)/i.test(q)) return 'requested_time';
   return null;
+}
+
+function isFarewell(text) {
+  return /\b(?:goodbye|bye(?: bye)?|have a (?:good|great|nice) (?:day|night|evening)|take care|adios|hasta luego)\b|(?:до свидания|всего доброго|хорошего (?:дня|вечера)|спокойной ночи|adiós)/i.test(String(text || ''));
 }
 
 const ZIP_DIGIT_WORDS = Object.freeze({zero:'0',oh:'0',one:'1',two:'2',three:'3',four:'4',five:'5',six:'6',seven:'7',eight:'8',nine:'9',ноль:'0',нуль:'0',один:'1',одна:'1',два:'2',две:'2',три:'3',четыре:'4',пять:'5',шесть:'6',семь:'7',восемь:'8',девять:'9',cero:'0',uno:'1',dos:'2',tres:'3',cuatro:'4',cinco:'5',seis:'6',siete:'7',ocho:'8',nueve:'9'});
@@ -1030,21 +1040,30 @@ fastify.register(async (instance) => {
     let currentServiceFeeCents = null;
     let currentVisit = null;
     let visitSaveChain = Promise.resolve();
-    let feeFallbackTimer = null;
     let delegationInFlight = 0;
     let pendingServiceFee = null;
     let lastRequestedTimeMinutes = -1;
     let lastRequestedTimeText = '';
-    let lastFeeAnnouncementKey = '';
     let lastFeeOfferBand = 'unknown';
     let feeDisclosedForBand = false;
     let bothRatesAlreadyExplained = false;
-    let feeWrapupAttempted = false;
-    let zipWrapupAttempted = false;
     let knownServiceZip = '';
     let pendingField = null;
     let customerTurnField = null;
     let lastAssistantQuestionText = '';
+    let previousAssistantUtterance = '';
+    let endPlaybackMark = null;
+    let endPlaybackAcknowledged = false;
+    let serviceIntakeSeen = false;
+    let followupDeclined = false;
+    let contactOptOut = false;
+    let lastAudioResponseTurn = 0;
+    let mediaConnectedAt = Date.now();
+    let voiceWebhookAt = null;
+    let sessionRequestAt = null;
+    let firstAudioLogged = false;
+    const earlyAudio = [];
+
     let zipCaptureTurnId = 0;
     let zipSaveChain = Promise.resolve();
     let crmWriteChain = Promise.resolve();
@@ -1219,10 +1238,8 @@ fastify.register(async (instance) => {
     function clearAiTimers() {
       if (silenceMonitor) clearInterval(silenceMonitor);
       if (callbackOfferTimer) clearTimeout(callbackOfferTimer);
-      if (feeFallbackTimer) clearTimeout(feeFallbackTimer);
       if (zipRetryTimer) clearTimeout(zipRetryTimer);
       zipRetryTimer = null;
-      feeFallbackTimer = null;
       silenceMonitor = null;
       callbackOfferTimer = null;
     }
@@ -1265,6 +1282,30 @@ fastify.register(async (instance) => {
         }
       }
 
+      if (currentJobNumber) {
+        try {
+          await crmWriteChain;
+          await visitSaveChain;
+          const {rows:[saved]} = await pool.query(`SELECT j.job_number, j.status, c.name, c.preferred_language,
+            j.problem_summary, j.service_address, j.service_zip, j.requested_date_local::text AS requested_date_local,
+            j.requested_time_text, j.requested_window_start_minutes, j.requested_window_end_minutes,
+            j.service_fee_cents, j.callback_at_caller_number, (NULLIF(j.callback_phone,'') IS NOT NULL) AS alternate_callback,
+            j.confirmed_start FROM jobs j JOIN customers c ON c.id=j.customer_id WHERE j.job_number=$1`, [currentJobNumber]);
+          if (saved) {
+            const callbackAllowed = !contactOptOut && !followupDeclined && (saved.callback_at_caller_number === true || saved.alternate_callback);
+            const requiresApproval = serviceIntakeSeen && !saved.confirmed_start && callbackAllowed && Boolean(saved.requested_time_text);
+            if (requiresApproval) {
+              await recordJobEvent(currentJobNumber, isOutboundTest ? 'test_appointment_confirmation_requested' : 'appointment_confirmation_requested',
+                {test:isOutboundTest, status:'waiting_approval', manualFollowup:true, requestedDate:saved.requested_date_local, requestedTime:saved.requested_time_text, feeCents:saved.service_fee_cents});
+            }
+            const report = isOutboundTest ? saved : {job_number:saved.job_number,status:saved.status, preferred_language:saved.preferred_language,
+              address_present:Boolean(saved.service_address),zip_present:Boolean(saved.service_zip), problem_present:Boolean(saved.problem_summary),
+              requested_date_local:saved.requested_date_local,requested_time_text:saved.requested_time_text,service_fee_cents:saved.service_fee_cents,
+              callback_at_caller_number:saved.callback_at_caller_number,alternate_callback:saved.alternate_callback,confirmed_start:saved.confirmed_start};
+            console.log(`Call Summary (PostgreSQL): Job #${currentJobNumber}`, JSON.stringify({...report, test:isOutboundTest, manual_followup:requiresApproval ? 'waiting_approval' : 'not_created', close_reason:reason}));
+          }
+        } catch(error) { console.error('Call Summary / follow-up event error:', error.code || error.name); }
+      }
       console.log(`Closing call resources: ${reason}`);
       closeSockets();
     }
@@ -1334,9 +1375,40 @@ fastify.register(async (instance) => {
       await endTwilioCall(reason);
     }
 
+    async function finishNaturalConversation(turnId, decision) {
+      const customerAt = lastCustomerTranscriptAt;
+      const endingId = ++endSequence;
+      pendingEnd = { id: endingId, reason: 'semantic-conversation-end', cancelOnCustomer: true };
+      const valid = () => pendingEnd?.id === endingId && !shuttingDown && !transferInProgress && currentCustomerTurnId === turnId && lastCustomerTranscriptAt === customerAt;
+      const started = Date.now();
+      // Allow the live model a brief chance to respond on its own.
+      while (valid() && Date.now() - started < 1800 && lastAssistantAudioAt <= customerAt && !isFarewell(previousAssistantUtterance)) await sleep(100);
+      if (!valid()) return;
+      if (lastAssistantAudioAt <= customerAt && lastAssistantTranscriptAt <= customerAt && !isFarewell(previousAssistantUtterance)) {
+        const at = Date.now();
+        send({type:'session.commentary.append', delegation_id:null, content:decision.user_message || 'Thank you. Goodbye.'});
+        await waitForAssistantSpeechToFinish(at, 5000);
+      } else {
+        const until = Date.now() + 8000;
+        while (valid() && Date.now() < until && Date.now() - Math.max(lastAssistantAudioAt,lastAssistantTranscriptAt) < 1000) await sleep(100);
+      }
+      if (!valid()) return;
+      // Twilio mark is returned after queued audio has played (or been cleared).
+      const mark = 'natural-end-' + endingId;
+      endPlaybackMark = mark;
+      endPlaybackAcknowledged = false;
+      sendToTwilio({event:'mark', streamSid, mark:{name:mark}});
+      const until = Date.now() + 5000;
+      while (valid() && !endPlaybackAcknowledged && Date.now() < until) await sleep(100);
+      if (!valid()) return;
+      console.log(`Natural closing: Job #${currentJobNumber || '?'} playback=${endPlaybackAcknowledged ? 'acknowledged' : 'timeout'}`);
+      pendingEnd = null;
+      await endTwilioCall('semantic-conversation-end');
+    }
+
     function cancelPendingSilenceEnd() {
       if (pendingEnd?.cancelOnCustomer) {
-        console.log('Customer resumed; silence hangup cancelled');
+        console.log('Customer resumed; pending hangup cancelled');
         pendingEnd = null;
         clearTwilioAudio();
       }
@@ -1537,94 +1609,16 @@ fastify.register(async (instance) => {
       if (pendingServiceFee) await flushPendingVisit();
     }
 
-    function requestedFeeBand(decision) {
-      return currentVisit?.band || 'unknown';
-    }
-
-    function feeOfferText(band, language, flexible = false) {
-      const regular = SERVICE_PRICING.regular.feeCents / 100;
-      const off = SERVICE_PRICING.offHours.feeCents / 100;
-      const ru = language === 'ru', es = language === 'es';
-      if (band === 'regular') return ru
-        ? `Стоимость выезда в это время — $${regular}. При выполнении ремонта эта сумма засчитывается в его стоимость.`
-        : es ? `La visita en ese horario cuesta $${regular}. Se aplica al costo de la reparación si se realiza.`
-        : `The service call for that time is $${regular}, which goes toward the repair if you proceed.`;
-      if (band === 'off_hours') return ru
-        ? `Вне обычных часов выезд стоит $${off}. Если вам удобно подождать до обычных часов, с 8 утра до 6 вечера, выезд стоит $${regular}. Какой вариант вам подходит?`
-        : es ? `Fuera del horario regular, la visita cuesta $${off}. Si puede esperar al horario regular, de 8 a. m. a antes de las 6 p. m., cuesta $${regular}. ¿Qué opción prefiere?`
-        : `Just so you know, the after-hours service call is $${off}. If you can wait until regular hours, from 8 AM to before 6 PM, it's $${regular}. Which option works better for you?`;
-      if (flexible) return ru
-        ? `Выезд с 8 утра до 6 вечера стоит $${regular}, в остальное время — $${off}. Итоговый тариф зависит от согласованного времени.`
-        : es ? `La visita cuesta $${regular} en horario regular y $${off} fuera de ese horario. La tarifa depende de la hora confirmada.`
-        : `The service call is $${regular} during regular hours and $${off} after hours. The final fee depends on the confirmed visit time.`;
-      return ru
-        ? `Выезд с 8 утра до 6 вечера стоит $${regular}, в остальное время — $${off}. Какое время вам подходит?`
-        : es ? `La visita de 8 a. m. a antes de las 6 p. m. cuesta $${regular}; fuera de ese horario, $${off}. ¿Qué horario prefiere?`
-        : `The service call is $${regular} from 8 AM to before 6 PM, and $${off} outside those hours. Which time works better for you?`;
-    }
-
-    function maybeAnnounceServiceFee(decision, turnId, wrappingUp = false) {
-      if (!decision.service_intake_active || decision.explicit_end_request || transferInProgress || shuttingDown || twilioHangupRequested) return false;
-      if (currentCustomerTurnId > turnId || customerTurnBuffer.trim()) return false;
-      if (/\b(gas smell|smell of gas|carbon monoxide|fire|smoke)\b/i.test(decision.crm?.problem_summary || '')) return false;
-      const band = requestedFeeBand(decision);
+    function observeFeeDisclosure(decision) {
+      const band = currentVisit?.band || 'unknown';
       if (band !== lastFeeOfferBand) {
         lastFeeOfferBand = band;
-        lastFeeAnnouncementKey = '';
-        feeWrapupAttempted = false;
         feeDisclosedForBand = false;
       }
-      // The router sees the actual transcript, but may be racing the current reply.
-      // Do not inject routine commentary into a voice reply already in progress.
       if (decision.fee_disclosed_for_request && decision.requested_fee_band === band) {
         feeDisclosedForBand = true;
         if (band === 'off_hours' || band === 'ambiguous') bothRatesAlreadyExplained = true;
       }
-      if (feeDisclosedForBand || (band === 'ambiguous' && bothRatesAlreadyExplained) || lastFeeAnnouncementKey === band) return false;
-      if (wrappingUp && feeWrapupAttempted) return false;
-      if (!wrappingUp && !decision.should_announce_fee && !decision.fee_question) return false;
-      const customerActivityAt = lastCustomerTranscriptAt;
-      const voiceHasResponded = () => Math.max(lastAssistantAudioAt, lastAssistantTranscriptAt) > customerActivityAt;
-      const speak = () => {
-        if (currentCustomerTurnId !== turnId || customerTurnBuffer.trim() || lastCustomerTranscriptAt !== customerActivityAt ||
-            shuttingDown || twilioHangupRequested || transferInProgress || delegationInFlight || lastFeeAnnouncementKey === band) return false;
-        lastFeeAnnouncementKey = band;
-        if (wrappingUp) feeWrapupAttempted = true;
-        console.log(`Intake fee fallback: Job #${currentJobNumber || '?'} band=${band} wrapup=${wrappingUp}`);
-        send({ type: 'session.commentary.append', delegation_id: null, content: feeOfferText(band, decision.crm?.preferred_language,
-          /\b(anytime|no preference|whenever|flexible)\b/i.test(currentVisit?.text || '')) });
-        return true;
-      };
-      if (wrappingUp) {
-        // Only at a routine closing: give one chance to disclose missing price.
-        if (Date.now() - Math.max(lastAssistantAudioAt,lastAssistantTranscriptAt) < 1200) return false;
-        return speak();
-      }
-      if (feeFallbackTimer) clearTimeout(feeFallbackTimer);
-      if (!voiceHasResponded()) {
-        feeFallbackTimer = setTimeout(() => {
-          feeFallbackTimer = null;
-          if (!voiceHasResponded()) speak();
-        }, 2200);
-      }
-      return false;
-    }
-
-    function checkRoutineIntakeClosing(decision, turnId) {
-      if (!decision.service_intake_active || decision.explicit_end_request || currentCustomerTurnId > turnId || customerTurnBuffer.trim()) return false;
-      if (maybeAnnounceServiceFee(decision, turnId, true)) return true;
-      if (!knownServiceZip && !zipWrapupAttempted) {
-        zipWrapupAttempted = true;
-        pendingField = 'service_zip';
-        const lang = decision.crm?.preferred_language;
-        const question = lang === 'ru' ? 'И ещё уточните, пожалуйста, ZIP-код адреса, куда нужен выезд.'
-          : lang === 'es' ? 'Antes de terminar, ¿cuál es el código postal de la dirección del servicio?'
-          : 'Before we finish, what is the ZIP code for the service address?';
-        console.log(`Intake ZIP reminder: Job #${currentJobNumber || '?'}`);
-        send({ type: 'session.commentary.append', delegation_id: null, content: question });
-        return true;
-      }
-      return false;
     }
 
     async function saveCallbackEvent(eventType, details = {}) {
@@ -1696,6 +1690,7 @@ Latest exact requested minutes: ${lastRequestedTimeMinutes}
 Latest requested local date: ${currentVisit?.date || '(unknown)'}
 Latest window start/end minutes: ${currentVisit?.start ?? -1}/${currentVisit?.end ?? -1}
 Latest computed price band: ${currentVisit?.band || 'unknown'}
+Applicable fee previously disclosed for current band: ${feeDisclosedForBand ? 'yes' : 'not established'}
 Both rate options previously disclosed (router observation): ${bothRatesAlreadyExplained ? 'yes' : 'not established'}
 Known service ZIP (from this intake): ${knownServiceZip || '(missing)'}
 EXPECTED INTAKE FIELD for this customer turn: ${expectedField || '(none)'}
@@ -1823,6 +1818,10 @@ Resolve the backend request using only verified call state and known business ru
         decision.action = 'continue';
       }
       console.log(`Intent decision [${trigger}]:`, JSON.stringify(decision));
+      if (decision.service_intake_active) serviceIntakeSeen = true;
+      if (decision.crm?.callback_at_caller_number === 'no' && !decision.crm?.callback_phone) followupDeclined = true;
+      if (decision.crm?.callback_at_caller_number === 'yes' || decision.crm?.callback_phone) followupDeclined = false;
+      if (decision.action === 'decline_and_end') followupDeclined = true;
       // CRM and fee errors must not prevent call-control actions.
       try {
         await applyCrmUpdate(decision);
@@ -1847,13 +1846,13 @@ Resolve the backend request using only verified call state and known business ru
       }
 
       if (decision.action === 'continue') {
-        maybeAnnounceServiceFee(decision, turnId);
+        observeFeeDisclosure(decision);
         return;
       }
 
       if (decision.action === 'clarify') {
         // Ordinary intake clarification belongs to the voice model.
-        if (decision.service_intake_active && !callbackOfferPending) { maybeAnnounceServiceFee(decision, turnId); return; }
+        if (decision.service_intake_active && !callbackOfferPending) { observeFeeDisclosure(decision); return; }
         send({
           type: 'session.commentary.append',
           delegation_id: null,
@@ -1893,12 +1892,8 @@ Resolve the backend request using only verified call state and known business ru
 
       if (decision.action === 'end_call') {
         if (currentCustomerTurnId > turnId || customerTurnBuffer.trim()) return;
-        if (checkRoutineIntakeClosing(decision, turnId)) return;
-        clearTwilioAudio();
-        await speakAndEnd(
-          decision.user_message || 'Thanks for calling. Have a good day.',
-          'semantic-conversation-end'
-        );
+        // Mia owns the spoken goodbye. Never clear or replay an ordinary closing.
+        await finishNaturalConversation(turnId, decision);
       }
     }
 
@@ -1940,6 +1935,7 @@ Resolve the backend request using only verified call state and known business ru
         const requestTime = new Date();
         const decision = await routeCallIntent(buildRouterContext(turnText, slot, zipAnswer));
         if (shuttingDown || twilioHangupRequested || transferInProgress) return;
+        if (/\b(?:stop calling|do not call(?: me)?|don't call(?: me)?|no more calls|remove me from your list)\b|(?:не звоните|не перезванивайте|больше не звоните|no me llame)/i.test(turnText)) contactOptOut = true;
         protectZipDecision(decision, slot, zipAnswer, knownServiceZip, turnId < zipCaptureTurnId, turnText);
         await applySemanticDecision(decision, turnId, trigger, requestTime);
         maybeRetryZip(turnId, decision, zipAnswer, slot);
@@ -1960,7 +1956,7 @@ Resolve the backend request using only verified call state and known business ru
         if (pendingField === 'service_zip') pendingField = null;
       } else if (slot === 'service_zip' && ['partial','invalid'].includes(zipAnswer.kind)) {
         console.log(`Intake ZIP ${zipAnswer.kind}: Job #${currentJobNumber || '?'}`);
-      } else if (slot !== 'service_zip' && pendingField === slot) {
+      } else if (pendingField === slot) {
         pendingField = null;
       }
       lastRoutedCustomerTurnId = turnId;
@@ -2021,7 +2017,7 @@ Resolve the backend request using only verified call state and known business ru
             shuttingDown ||
             twilioHangupRequested ||
             callbackOfferPending ||
-            callbackOfferDeclined
+            callbackOfferDeclined || pendingEnd
           ) {
             return;
           }
@@ -2044,7 +2040,7 @@ Resolve the backend request using only verified call state and known business ru
       }
 
       silenceMonitor = setInterval(() => {
-        if (!sessionReady || transferInProgress || shuttingDown || twilioHangupRequested) return;
+        if (!sessionReady || transferInProgress || shuttingDown || twilioHangupRequested || pendingEnd) return;
         const now = Date.now();
 
         if (silencePhase === 'prompting') {
@@ -2119,6 +2115,7 @@ Resolve the backend request using only verified call state and known business ru
     function startSession() {
       if (sessionRequested || !streamAuthorized || !streamSid || openAiWs.readyState !== WebSocket.OPEN) return;
       sessionRequested = true;
+      sessionRequestAt = Date.now();
       send({
         type: 'session.start',
         session: {
@@ -2149,6 +2146,7 @@ Resolve the backend request using only verified call state and known business ru
           lastAssistantTranscriptAt = sessionReadyAt;
           openAiSessionId = event.session?.id || null;
           console.log('GPT-Live-1 session:', openAiSessionId);
+          console.log(`Voice latency: session_ready_ms=${sessionRequestAt ? sessionReadyAt-sessionRequestAt : 'unknown'} stream_to_ready_ms=${sessionReadyAt-mediaConnectedAt}`);
 
           if (resumeReason === 'callback-timeout-transfer-unavailable') {
             void maybeHandleSpecialResume();
@@ -2166,6 +2164,7 @@ Resolve the backend request using only verified call state and known business ru
             content: `Your first spoken line on this call is exactly: "${firstLine}"`,
           });
           send({ type: 'session.commentary.append', delegation_id: null, content: firstLine });
+          for (const audio of earlyAudio.splice(0)) send({type:'session.input_audio.append', audio});
           scheduleAiTimers();
           return;
         }
@@ -2176,19 +2175,29 @@ Resolve the backend request using only verified call state and known business ru
           connection.readyState === WebSocket.OPEN
         ) {
           lastAssistantAudioAt = Date.now();
+          if (currentCustomerTurnId > lastAudioResponseTurn) {
+            lastAudioResponseTurn = currentCustomerTurnId;
+            console.log(`Voice latency: Job #${currentJobNumber || '?'} turn=${currentCustomerTurnId} last_transcript_to_audio_ms=${Math.max(0,lastAssistantAudioAt-lastCustomerTranscriptAt)} (approx)`);
+          }
+          if (!firstAudioLogged) {
+            firstAudioLogged = true;
+            console.log(`Voice latency: Job #${currentJobNumber || '?'} stream_to_first_audio_ms=${lastAssistantAudioAt-mediaConnectedAt} session_ready_to_first_audio_ms=${lastAssistantAudioAt-sessionReadyAt} answer_webhook_to_first_audio_ms=${voiceWebhookAt ? lastAssistantAudioAt-voiceWebhookAt : 'unknown'}`);
+          }
           sendToTwilio({ event: 'media', streamSid, media: { payload: event.delta } });
           return;
         }
 
         if (event.type === 'session.input_transcript.delta') {
           console.log('Customer:', event.delta);
-          if (feeFallbackTimer) clearTimeout(feeFallbackTimer);
           if (zipRetryTimer) clearTimeout(zipRetryTimer);
           zipRetryTimer = null;
-          feeFallbackTimer = null;
           if (customerTurnBuffer.length === 0) {
             const detected = detectPendingIntakeField(lastAssistantQuestionText);
+            // Do not carry an old ZIP question through an acknowledgment or a goodbye.
             if (detected !== undefined) pendingField = detected;
+            else if (pendingField !== 'service_zip' || knownServiceZip) pendingField = null;
+            if (isFarewell(event.delta)) pendingField = null;
+            previousAssistantUtterance = lastAssistantQuestionText;
             customerTurnField = pendingField;
             lastAssistantQuestionText = '';
             if (customerTurnField) console.log(`Intake pending field: ${customerTurnField}`);
@@ -2262,11 +2271,25 @@ Resolve the backend request using only verified call state and known business ru
           return;
         }
 
+        if (data.event === 'media' && streamSid && !sessionReady && !shuttingDown && typeof data.media?.payload === 'string') {
+          // Keep up to ~2 seconds of early audio in RAM; replay only after authorization.
+          if (data.media.payload.length <= 1024) {
+            earlyAudio.push(data.media.payload);
+            if (earlyAudio.length > 100) earlyAudio.shift();
+          }
+          return;
+        }
+        if (data.event === 'mark' && data.mark?.name === endPlaybackMark) {
+          endPlaybackAcknowledged = true;
+          return;
+        }
         if (data.event === 'start') {
           if (streamSid) return;
           streamSid = data.start.streamSid;
           currentCallSid = data.start.callSid || null;
           const custom = data.start.customParameters || {};
+          const webhookTime = Number(custom.AnswerWebhookMs);
+          if (Number.isFinite(webhookTime) && webhookTime > 0 && webhookTime <= Date.now()) voiceWebhookAt = webhookTime;
           if (custom.OutboundTestId || custom.OutboundTestToken) {
             try {
               const test = await outboundTest.claimStream(custom.OutboundTestId, currentCallSid, custom.OutboundTestToken);
@@ -2385,7 +2408,7 @@ async function start() {
     await fastify.listen({ port: PORT, host: '0.0.0.0' });
     console.log(`AI Call Center listening on port ${PORT}`);
     console.log('Thumbtack endpoint: /thumbtack/webhook');
-    console.log('Intake policy v3.6: visit windows, nullable fee, pending fields and ZIP capture enabled');
+    console.log('Intake policy v3.7: natural conversation, silent routing, callback handoff, latency metrics enabled');
     console.log('Thumbtack parser version: 3.1');
     void logThumbtackCrmCoverage().catch((error) =>
       console.warn('Thumbtack CRM coverage unavailable:', error.code || error.name));
